@@ -33,6 +33,13 @@ param(
     [string]$Backend
 )
 
+# A program that fails sets $LASTEXITCODE and does not throw, so 'catch' never sees it.
+function Assert-LastExitCode([string]$Command) {
+    if ($LASTEXITCODE -ne 0) {
+        throw "'$Command' exited with code $LASTEXITCODE."
+    }
+}
+
 # Notify script start
 Write-Host "--- DevContainer Startup & Connection Script ---"
 Write-Host "Using backend: $($Backend)"
@@ -63,7 +70,11 @@ if ($Backend -eq 'podman') {
     # --- Step 1a: Initialize Podman machine ---
     Write-Host "Initializing Podman machine 'claudeVM'..."
     try {
-        & podman machine init claudeVM
+        & podman machine inspect claudeVM | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            & podman machine init claudeVM
+            Assert-LastExitCode 'podman machine init'
+        }
         Write-Host "Podman machine 'claudeVM' initialized or already exists."
     } catch {
         Write-Error "Failed to initialize Podman machine: $($_.Exception.Message)"
@@ -73,7 +84,11 @@ if ($Backend -eq 'podman') {
     # --- Step 1b: Start Podman machine ---
     Write-Host "Starting Podman machine 'claudeVM'..."
     try {
-        & podman machine start claudeVM -q
+        $state = & podman machine inspect claudeVM --format '{{.State}}'
+        if ($state -ne 'running') {
+            & podman machine start claudeVM -q
+            Assert-LastExitCode 'podman machine start'
+        }
         Write-Host "Podman machine started or already running."
     } catch {
         Write-Error "Failed to start Podman machine: $($_.Exception.Message)"
@@ -84,6 +99,7 @@ if ($Backend -eq 'podman') {
     Write-Host "Setting default Podman connection to 'claudeVM'..."
     try {
         & podman system connection default claudeVM
+        Assert-LastExitCode 'podman system connection default'
         Write-Host "Default connection set."
     } catch {
         Write-Warning "Failed to set default Podman connection (may be already set or machine issue): $($_.Exception.Message)"
@@ -96,6 +112,7 @@ if ($Backend -eq 'podman') {
     Write-Host "Checking if Docker Desktop is running and docker command is available..."
     try {
         docker info | Out-Null
+        Assert-LastExitCode 'docker info'
         Write-Host "Docker Desktop (daemon) is running."
     } catch {
         Write-Error "Docker Desktop is not running or docker command not found."
@@ -112,6 +129,7 @@ try {
         $arguments += '--docker-path', 'podman'
     }
     & devcontainer @arguments
+    Assert-LastExitCode 'devcontainer up'
     Write-Host "DevContainer startup process completed."
 } catch {
     Write-Error "Failed to bring up DevContainer: $($_.Exception.Message)"
@@ -123,7 +141,9 @@ Write-Host "Finding the DevContainer ID..."
 $currentFolder = (Get-Location).Path
 
 try {
-    $containerId = (& $Backend ps --filter "label=devcontainer.local_folder=$currentFolder" --format '{{.ID}}').Trim()
+    $containerIds = @(& $Backend ps --filter "label=devcontainer.local_folder=$currentFolder" --format '{{.ID}}')
+    Assert-LastExitCode "$Backend ps"
+    $containerId = $containerIds | Select-Object -First 1
 } catch {
     $displayCommand = "$Backend ps --filter `"label=devcontainer.local_folder=$currentFolder`" --format '{{.ID}}'"
     Write-Error "Failed to get container ID (Command: $displayCommand): $($_.Exception.Message)"

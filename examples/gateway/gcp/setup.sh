@@ -28,7 +28,7 @@
 set -euo pipefail
 
 # ---- configuration (env-overridable) ----------------------------------------
-PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null)}"
+PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null || true)}"
 REGION="${REGION:-${CLOUDSDK_COMPUTE_REGION:-us-east5}}"   # guide §1 uses us-east5 (Agent Platform model region)
 
 SA_NAME="${SA_NAME:-claude-gateway}"                       # §2 service account
@@ -43,6 +43,7 @@ VERSION_FILE="${VERSION_FILE:-./.claude-version}"          # pins the resolved r
 DOCKERFILE="${DOCKERFILE:-./Dockerfile}"
 CLAUDE_BINARY="${CLAUDE_BINARY:-./claude}"                 # linux-x64 Claude Code binary; downloaded from RELEASES_URL if missing
 CLAUDE_SHA256="${CLAUDE_SHA256:-}"                         # optional: out-of-band sha256 pin for the downloaded binary, checked in addition to the release manifest
+CLAUDE_SHA256="$(printf '%s' "${CLAUDE_SHA256}" | tr '[:upper:]' '[:lower:]')"   # openssl emits lowercase hex; some tools (PowerShell Get-FileHash) publish uppercase
 
 VPC_NETWORK="${VPC_NETWORK:-cc-gateway-vpc}"
 SUBNET="${SUBNET:-cc-gateway-subnet}"
