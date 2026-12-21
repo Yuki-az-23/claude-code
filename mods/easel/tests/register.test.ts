@@ -21,6 +21,43 @@ describe('register', () => {
     expect(JSON.stringify(answer)).toContain('apples: 12')
   })
 
+  test('a stream of pretty-printed records draws, as jq prints one', async ($, on) => {
+    Fixtures.watchedTerminal(on)
+
+    const answer = await $.tool.call({
+      tool: 'mcp__easel__chart',
+      data:
+        'Here they are:\n{\n  "fruit": "apples",\n  "at": {\n    "aisle": 1\n' +
+        '  },\n  "crates": 12\n}\n{\n  "fruit": "pears",\n  "at": {\n' +
+        '    "aisle": 2\n  },\n  "crates": 7\n}\n' +
+        '{"fruit":"plums","at":{"aisle":3},"crates":3}',
+      x: 'fruit',
+      y: ['crates'],
+    })
+    const drawn = JSON.stringify(answer)
+
+    expect(drawn).toContain('apples: 12')
+    expect(drawn).toContain('pears: 7')
+    expect(drawn).toContain('plums: 3')
+  })
+
+  test('a record cut short does not hide the ones after it', async ($, on) => {
+    Fixtures.watchedTerminal(on)
+
+    const answer = await $.tool.call({
+      tool: 'mcp__easel__chart',
+      data:
+        '{\n  "fruit": "apples",\n{\n  "fruit": "pears",\n  "crates": 7\n}\n' +
+        '{\n  "fruit": "plums",\n  "crates": 3\n}',
+      x: 'fruit',
+      y: ['crates'],
+    })
+    const drawn = JSON.stringify(answer)
+
+    expect(drawn).toContain('pears: 7')
+    expect(drawn).toContain('plums: 3')
+  })
+
   test('the answer of a metrics service gets an automatic chart', async ($, on) => {
     Fixtures.watchedTerminal(on)
     on('tool.call', { tool: Fixtures.QUERY_TOOL }, () => ({

@@ -3,12 +3,13 @@ import Patterns from '../../patterns'
 import type Types from '../../types'
 import { bracketedBlockOf } from './bracketed-block-of'
 import { parsedJson } from './parsed-json'
+import { withJoinedBlocks } from './with-joined-blocks'
 
 /**
  * Reads JSON from the whole, then from one block, then line by line.
  *
  * The block runs from the first lone bracket to the last: pretty-printed
- * JSON in prose.
+ * JSON in prose. Line by line, a pretty-printed value counts as one line.
  *
  * @param text the text, with no invisible codes
  * @returns the values found, and how many record lines do not parse
@@ -27,7 +28,9 @@ export function jsonValuesIn(text: string): Types.JsonValues {
     return { values: [blockValue], unparsedLines: 0 }
   }
 
-  const jsonLines = lines.filter(line => Patterns.JSON_LINE.test(line))
+  const jsonLines = withJoinedBlocks(lines).filter(line =>
+    Patterns.JSON_LINE.test(line),
+  )
   const parsedLines = jsonLines.map(line => parsedJson(line))
 
   return {

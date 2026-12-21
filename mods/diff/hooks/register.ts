@@ -1643,6 +1643,8 @@ export function register(on: On) {
 
     columns = e.viewport?.columns ?? columns
 
+    const isFirstDrawing = awaited !== null
+
     if (awaited !== null) {
       const trigger = awaited
 
@@ -1656,6 +1658,11 @@ export function register(on: On) {
      * heard of, gets the dock's.
      */
     const placement = e.props.placement === 'inline' ? 'inline' : 'dock'
+
+    // openPane left this to the drawing: it could not tell the seat.
+    if (isFirstDrawing && placement === 'dock') {
+      void host.registerCommand(DOCKED_COMMAND_SPEC).catch(() => undefined)
+    }
 
     /**
      * A seat that changed since the last drawing lists other rows, whose
