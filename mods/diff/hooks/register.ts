@@ -56,6 +56,8 @@ export function register(on: On) {
   let sessionStartMs = 0
   let isPaneOpen = false
   let awaited: (typeof Record.SHOWN_TRIGGERS)[number] | null = null
+  // A kept pane opens with no seat known: /diff registers once it docks.
+  let isDockAwaited = false
   let dialogRows: number | null = null
   let dialogColumns = 0
   let hasAutoOpened = false
@@ -1178,6 +1180,8 @@ export function register(on: On) {
       void engine.registerCommand(DOCKED_COMMAND_SPEC).catch(() => undefined)
     }
 
+    isDockAwaited = outcome === 'awaited'
+
     if (outcome === 'awaited') {
       awaited = trigger
     } else {
@@ -1198,6 +1202,7 @@ export function register(on: On) {
     await engine.closePane({ id: Names.PANE_ID })
     isPaneOpen = false
     awaited = null
+    isDockAwaited = false
     stopPoll()
   }
 
@@ -1643,8 +1648,6 @@ export function register(on: On) {
 
     columns = e.viewport?.columns ?? columns
 
-    const isFirstDrawing = awaited !== null
-
     if (awaited !== null) {
       const trigger = awaited
 
@@ -1659,8 +1662,8 @@ export function register(on: On) {
      */
     const placement = e.props.placement === 'inline' ? 'inline' : 'dock'
 
-    // openPane left this to the drawing: it could not tell the seat.
-    if (isFirstDrawing && placement === 'dock') {
+    if (isDockAwaited && placement === 'dock') {
+      isDockAwaited = false
       void host.registerCommand(DOCKED_COMMAND_SPEC).catch(() => undefined)
     }
 
@@ -1857,6 +1860,7 @@ export function register(on: On) {
     if (isClosed) {
       isPaneOpen = false
       awaited = null
+      isDockAwaited = false
       stopPoll()
     }
 
