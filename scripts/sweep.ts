@@ -43,6 +43,19 @@ async function githubRequest<T>(
   return response.json();
 }
 
+// Reads a list to its end, or to maxPages. GitHub answers 404 for an issue
+// deleted since it was listed; its lists read as empty.
+async function githubList(endpoint: string, maxPages = Infinity): Promise<any[]> {
+  const items: any[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const pageItems = await githubRequest<any>(`${endpoint}per_page=100&page=${page}`);
+    if (!Array.isArray(pageItems)) break;
+    items.push(...pageItems);
+    if (pageItems.length < 100) break;
+  }
+  return items;
+}
+
 // --
 
 const isStaleExempt = (issue: any) =>
@@ -116,66 +129,66 @@ async function closeExpired(owner: string, repo: string) {
     cutoff.setDate(cutoff.getDate() - days);
     console.log(`\n=== ${label} (${days}d timeout) ===`);
 
-    for (let page = 1; page <= 10; page++) {
-      const issues = await githubRequest<any[]>(
-        `/repos/${owner}/${repo}/issues?state=open&labels=${label}&sort=updated&direction=asc&per_page=100&page=${page}`
-      );
-      if (issues.length === 0) break;
+    // Listed before any is closed: closing one moves the rest up a place, and
+    // the next page would skip as many as were closed.
+    const issues = await githubList(
+      `/repos/${owner}/${repo}/issues?state=open&labels=${label}&sort=updated&direction=asc&`,
+      10
+    );
 
-      for (const issue of issues) {
-        if (issue.pull_request) continue;
-        if (issue.locked) continue;
+    for (const issue of issues) {
+      if (issue.pull_request) continue;
+      if (issue.locked) continue;
 
-        const thumbsUp = issue.reactions?.["+1"] ?? 0;
-        if (thumbsUp >= STALE_UPVOTE_THRESHOLD) continue;
+      const thumbsUp = issue.reactions?.["+1"] ?? 0;
+      if (thumbsUp >= STALE_UPVOTE_THRESHOLD) continue;
 
-        const base = `/repos/${owner}/${repo}/issues/${issue.number}`;
+      const base = `/repos/${owner}/${repo}/issues/${issue.number}`;
 
-        if (label === "stale" && isStaleExempt(issue)) {
-          if (DRY_RUN) {
-            console.log(`#${issue.number}: would remove stale (exempt label) — ${issue.title}`);
-          } else {
-            await githubRequest(`${base}/labels/stale`, "DELETE");
-            console.log(`#${issue.number}: removed stale (exempt label)`);
-          }
-          continue;
-        }
-
-        const events = await githubRequest<any[]>(`${base}/events?per_page=100`);
-
-        const labeledAt = events
-          .filter((e) => e.event === "labeled" && e.label?.name === label)
-          .map((e) => new Date(e.created_at))
-          .pop();
-
-        if (!labeledAt || labeledAt > cutoff) continue;
-
-        // Skip if a non-bot user commented after the label was applied.
-        // The triage workflow should remove lifecycle labels on human
-        // activity, but check here too as a safety net.
-        const comments = await githubRequest<any[]>(
-          `${base}/comments?since=${labeledAt.toISOString()}&per_page=100`
-        );
-        const hasHumanComment = comments.some(
-          (c) => c.user && c.user.type !== "Bot"
-        );
-        if (hasHumanComment) {
-          console.log(
-            `#${issue.number}: skipping (human activity after ${label} label)`
-          );
-          continue;
-        }
-
+      if (label === "stale" && isStaleExempt(issue)) {
         if (DRY_RUN) {
-          const age = Math.floor((Date.now() - labeledAt.getTime()) / 86400000);
-          console.log(`#${issue.number}: would close (${label}, ${age}d old) — ${issue.title}`);
+          console.log(`#${issue.number}: would remove stale (exempt label) — ${issue.title}`);
         } else {
-          await githubRequest(`${base}/comments`, "POST", { body: CLOSE_MESSAGE(reason) });
-          await githubRequest(base, "PATCH", { state: "closed", state_reason: "not_planned" });
-          console.log(`#${issue.number}: closed (${label})`);
+          await githubRequest(`${base}/labels/stale`, "DELETE");
+          console.log(`#${issue.number}: removed stale (exempt label)`);
         }
-        closed++;
+        continue;
       }
+
+      const events = await githubList(`${base}/events?`);
+
+      const labeledAt = events
+        .filter((e) => e.event === "labeled" && e.label?.name === label)
+        .map((e) => new Date(e.created_at))
+        .pop();
+
+      if (!labeledAt || labeledAt > cutoff) continue;
+
+      // Skip if a non-bot user commented after the label was applied.
+      // The triage workflow should remove lifecycle labels on human
+      // activity, but check here too as a safety net.
+      const comments = await githubRequest<any[]>(
+        `${base}/comments?since=${labeledAt.toISOString()}&per_page=100`
+      );
+      const hasHumanComment = comments.some(
+        (c) => c.user && c.user.type !== "Bot"
+      );
+      if (hasHumanComment) {
+        console.log(
+          `#${issue.number}: skipping (human activity after ${label} label)`
+        );
+        continue;
+      }
+
+      if (DRY_RUN) {
+        const age = Math.floor((Date.now() - labeledAt.getTime()) / 86400000);
+        console.log(`#${issue.number}: would close (${label}, ${age}d old) — ${issue.title}`);
+      } else {
+        await githubRequest(`${base}/comments`, "POST", { body: CLOSE_MESSAGE(reason) });
+        await githubRequest(base, "PATCH", { state: "closed", state_reason: "not_planned" });
+        console.log(`#${issue.number}: closed (${label})`);
+      }
+      closed++;
     }
   }
 
