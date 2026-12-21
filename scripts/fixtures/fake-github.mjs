@@ -25,8 +25,8 @@ globalThis.fetch = async (url, { method = "GET", body } = {}) => {
   }
 
   if (world.failReads) return reply({}, 500);
-  // An issue deleted after it was listed.
-  if (world.deleted?.some((n) => path.includes(`/issues/${n}/`))) return reply({}, 404);
+  // What a deleted issue answers, by the end of its path.
+  if (world.gone?.some((end) => path.endsWith(end))) return reply({}, 410);
   if (path.endsWith("/events")) return reply(pageOf(world.events, searchParams));
   if (path.endsWith("/reactions")) {
     const commentId = path.split("/").at(-2);
@@ -39,5 +39,7 @@ globalThis.fetch = async (url, { method = "GET", body } = {}) => {
     const listed = world.issues.filter((i) => !label || i.labels.some((l) => l.name === label));
     return reply(pageOf(listed, searchParams));
   }
-  return reply({}, 404);
+  // One issue, which may have changed since it was listed.
+  const issue = [...(world.changed ?? []), ...world.issues].find((i) => path.endsWith(`/issues/${i.number}`));
+  return issue ? reply(issue) : reply({}, 404);
 };

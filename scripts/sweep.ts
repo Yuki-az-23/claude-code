@@ -35,7 +35,8 @@ async function githubRequest<T>(
   });
 
   if (!response.ok) {
-    if (response.status === 404) return {} as T;
+    // Not there, or deleted.
+    if (response.status === 404 || response.status === 410) return {} as T;
     const text = await response.text();
     throw new Error(`GitHub API ${response.status}: ${text}`);
   }
@@ -43,8 +44,8 @@ async function githubRequest<T>(
   return response.json();
 }
 
-// Reads a list to its end, or to maxPages. GitHub answers 404 for an issue
-// deleted since it was listed; its lists read as empty.
+// Reads a list to its end, or to maxPages. The lists of a deleted issue read
+// as empty.
 async function githubList(endpoint: string, maxPages = Infinity): Promise<any[]> {
   const items: any[] = [];
   for (let page = 1; page <= maxPages; page++) {
@@ -167,9 +168,7 @@ async function closeExpired(owner: string, repo: string) {
       // Skip if a non-bot user commented after the label was applied.
       // The triage workflow should remove lifecycle labels on human
       // activity, but check here too as a safety net.
-      const comments = await githubRequest<any[]>(
-        `${base}/comments?since=${labeledAt.toISOString()}&per_page=100`
-      );
+      const comments = await githubList(`${base}/comments?since=${labeledAt.toISOString()}&`);
       const hasHumanComment = comments.some(
         (c) => c.user && c.user.type !== "Bot"
       );
@@ -177,6 +176,19 @@ async function closeExpired(owner: string, repo: string) {
         console.log(
           `#${issue.number}: skipping (human activity after ${label} label)`
         );
+        continue;
+      }
+
+      // The list was read before earlier issues were closed, so look again.
+      const current = await githubRequest<any>(base);
+      const isStillDue =
+        current.state === "open" &&
+        !current.locked &&
+        current.labels?.some((l: any) => l.name === label) &&
+        (current.reactions?.["+1"] ?? 0) < STALE_UPVOTE_THRESHOLD &&
+        !(label === "stale" && isStaleExempt(current));
+      if (!isStillDue) {
+        console.log(`#${issue.number}: skipping (changed since it was listed)`);
         continue;
       }
 
