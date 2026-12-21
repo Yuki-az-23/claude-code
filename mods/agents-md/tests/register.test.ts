@@ -151,6 +151,29 @@ describe('register', () => {
     })
   }
 
+  test('a session rooted at / gets a nested AGENTS.md once', async ($, on) => {
+    mock.env(on, {})
+    on('session.root', () => ({ value: '/' }))
+    on('session.cwd', () => ({ value: '/' }))
+    on('fs.ancestors', ($, e) => ({
+      value: e.names.includes('AGENTS.md')
+        ? [
+            Fixtures.ancestorOf('/', 'AGENTS.md', '# top\n'),
+            Fixtures.ancestorOf('/pkg', 'AGENTS.md', '# nested\n'),
+          ]
+        : [],
+    }))
+    on('tool.call', () => ({ result: { type: 'text', file: {} } }))
+
+    const read = { tool: 'Read', file_path: '/pkg/index.ts' }
+    const { context = [] } = await $.tool.call(read)
+    const again = await $.tool.call(read)
+
+    expect(context.some(text => text.includes('# nested'))).toBe(true)
+    expect(context.some(text => text.includes('# top'))).toBe(false)
+    expect(again.context ?? []).toEqual([])
+  })
+
   test('with no telemetry noun the start goes on untouched', async ($, on) => {
     const started = Fixtures.projectOf(
       on,

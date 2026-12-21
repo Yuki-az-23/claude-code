@@ -8,5 +8,11 @@ import { normalSpellingOf } from './normal-spelling-of.js'
  * @param dir an absolute directory
  * @returns true when `path` is under `dir` and not `dir` itself
  */
-export const isBelow = (path: string, dir: string): boolean =>
-  normalSpellingOf(path).startsWith(`${normalSpellingOf(dir)}/`)
+export function isBelow(path: string, dir: string): boolean {
+  const spelled = normalSpellingOf(path)
+  const above = normalSpellingOf(dir)
+  // `/` is the one directory whose normal spelling ends in a separator
+  const prefix = above.endsWith('/') ? above : `${above}/`
+
+  return spelled !== above && spelled.startsWith(prefix)
+}

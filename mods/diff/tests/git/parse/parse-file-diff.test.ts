@@ -36,6 +36,20 @@ describe('parse-file-diff', () => {
     ).toEqual(['---- old rule', '+--- new rule'])
   })
 
+  test('a file turned symlink: the second patch header is no edit', () => {
+    expect(
+      Parse.parseFileDiff(
+        `diff --git a/link b/link\ndeleted file mode 100644\n--- a/link\n` +
+          `+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n--- two\n` +
+          `diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n` +
+          `+++ b/link\n@@ -0,0 +1 @@\n+z.ts\n\\ No newline at end of file\n`,
+      ).hunks,
+    ).toEqual([
+      { oldStart: 1, newStart: 0, lines: ['-one', '--- two'] },
+      { oldStart: 0, newStart: 1, lines: ['+z.ts'] },
+    ])
+  })
+
   test('the body is cut at the line cap and marked truncated', () => {
     const body = Array.from(
       { length: Limits.MAX_LINES_PER_FILE + Fixtures.PAST_THE_CAP },
