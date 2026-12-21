@@ -94,12 +94,23 @@ def runs_claude_code_action(step: dict) -> bool:
     return action is not None and "claude_args" in (action.get("inputs") or {})
 
 
+def claude_steps(steps: list[dict], inside: tuple[str, ...] = ()):
+    """Each step that runs the Claude Code action, with the local actions it is inside,
+    outermost first. A local action that accepts claude_args is itself such a step: what the
+    workflow passes it is checked."""
+    for step in steps:
+        uses = str(step.get("uses", ""))
+        if runs_claude_code_action(step):
+            yield inside, step
+        elif uses not in inside:
+            action = load_local_action(uses) or {}
+            yield from claude_steps(steps_of(action.get("runs") or {}), (*inside, uses))
+
+
 def job_calls_claude(job: dict) -> bool:
-    if contains_marker(job):
+    if contains_marker(job) or any(claude_steps(steps_of(job))):
         return True
     for step in steps_of(job):
-        if runs_claude_code_action(step):
-            return True
         action = load_local_action(str(step.get("uses", "")))
         if action is not None and contains_marker(action):
             return True
@@ -264,13 +275,15 @@ def check_job(file_name: str, job_id: str, job: dict, workflow_env: dict) -> lis
             f"{where} mentions 'defaultMode': settings must not set a permission mode. {HELP}"
         )
     for index, step in enumerate(steps_of(job), start=1):
-        if not runs_claude_code_action(step):
-            continue
-        inherited_env = {**workflow_env, **(job.get("env") or {})}
-        problem = permission_mode_problem(step, exempt, inherited_env)
-        if problem:
-            step_label = f"step '{step['name']}'" if "name" in step else f"step {index}"
-            errors.append(f"{where}, {step_label}: {problem}. {HELP}")
+        step_label = f"step '{step['name']}'" if "name" in step else f"step {index}"
+        for inside, claude_step in claude_steps([step]):
+            inherited_env = {**workflow_env, **(job.get("env") or {})}
+            if inside:
+                inherited_env |= step.get("env") or {}
+            problem = permission_mode_problem(claude_step, exempt, inherited_env)
+            if problem:
+                label = ", ".join([step_label, *(f"inside {uses}" for uses in inside)])
+                errors.append(f"{where}, {label}: {problem}. {HELP}")
     return errors
 
 
