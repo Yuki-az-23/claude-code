@@ -42,6 +42,7 @@ interface World {
   issues?: object[];
   comments?: object[];
   reactions?: object[];
+  reactionsByComment?: Record<number, object[]>;
   failReads?: boolean;
   failWrites?: boolean;
 }
@@ -103,6 +104,34 @@ test("a thumbs-down past the first page of reactions keeps the issue open", asyn
 test("a thumbs-down from someone other than the author keeps the issue open", async () => {
   const { isClosed } = await run({ reactions: [{ user: OTHER, content: "-1" }] });
   assert.equal(isClosed, false);
+});
+
+const EARLIER_NOTICE = { ...NOTICE, id: 800, created_at: daysAgo(20) };
+
+test("an objection to an earlier notice keeps the issue open", async () => {
+  const objection = comment(801, "Not a duplicate", AUTHOR, 15);
+  const { isClosed } = await run({ comments: [EARLIER_NOTICE, objection, NOTICE] });
+  assert.equal(isClosed, false);
+});
+
+test("a thumbs-down on an earlier notice keeps the issue open", async () => {
+  const { isClosed } = await run({
+    comments: [EARLIER_NOTICE, NOTICE],
+    reactionsByComment: { 800: [{ user: AUTHOR, content: "-1" }] },
+  });
+  assert.equal(isClosed, false);
+});
+
+test("two undisputed notices still close the issue", async () => {
+  const { isClosed } = await run({ comments: [EARLIER_NOTICE, NOTICE] });
+  assert.ok(isClosed);
+});
+
+test("a notice quoted by a deleted account does not stop the run", async () => {
+  const quoted = { ...NOTICE, id: 700, user: null, created_at: daysAgo(30) };
+  const { code, isClosed } = await run({ comments: [quoted, NOTICE] });
+  assert.equal(code, 0);
+  assert.ok(isClosed);
 });
 
 test("other reactions do not keep the issue open", async () => {

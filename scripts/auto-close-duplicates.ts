@@ -19,7 +19,7 @@ interface GitHubComment {
   id: number;
   body: string;
   created_at: string;
-  user: { type: string; id: number };
+  user: { type: string; id: number } | null;
 }
 
 interface GitHubReaction {
@@ -187,7 +187,7 @@ async function autoCloseDuplicates(): Promise<void> {
       (comment) =>
         comment.body.includes("Found") &&
         comment.body.includes("possible duplicate") &&
-        comment.user.type === "Bot"
+        comment.user?.type === "Bot"
     );
     console.log(
       `[DEBUG] Issue #${issue.number} has ${dupeComments.length} duplicate detection comments`
@@ -222,8 +222,12 @@ async function autoCloseDuplicates(): Promise<void> {
       )} days)`
     );
 
+    // An issue can get more than one notice; an objection to any of them counts.
+    const firstDupeDate = new Date(dupeComments[0].created_at);
     const commentsAfterDupe = comments.filter(
-      (comment) => new Date(comment.created_at) > dupeCommentDate
+      (comment) =>
+        !dupeComments.includes(comment) &&
+        new Date(comment.created_at) > firstDupeDate
     );
     console.log(
       `[DEBUG] Issue #${issue.number} - ${commentsAfterDupe.length} comments after duplicate detection`
@@ -237,14 +241,19 @@ async function autoCloseDuplicates(): Promise<void> {
     }
 
     console.log(
-      `[DEBUG] Issue #${issue.number} - checking reactions on duplicate comment...`
+      `[DEBUG] Issue #${issue.number} - checking reactions on duplicate comments...`
     );
-    const reactions = await githubList<GitHubReaction>(
-      `/repos/${owner}/${repo}/issues/comments/${lastDupeComment.id}/reactions`,
-      token
-    );
+    const reactions: GitHubReaction[] = [];
+    for (const dupeComment of dupeComments) {
+      reactions.push(
+        ...(await githubList<GitHubReaction>(
+          `/repos/${owner}/${repo}/issues/comments/${dupeComment.id}/reactions`,
+          token
+        ))
+      );
+    }
     console.log(
-      `[DEBUG] Issue #${issue.number} - duplicate comment has ${reactions.length} reactions`
+      `[DEBUG] Issue #${issue.number} - duplicate comments have ${reactions.length} reactions`
     );
 
     // The duplicate comment promises that any thumbs-down prevents closing.

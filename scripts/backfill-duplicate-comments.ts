@@ -21,7 +21,7 @@ interface GitHubComment {
   id: number;
   body: string;
   created_at: string;
-  user: { type: string; id: number };
+  user: { type: string; id: number } | null;
 }
 
 async function githubRequest<T>(endpoint: string, token: string, method: string = 'GET', body?: any): Promise<T> {
@@ -42,7 +42,24 @@ async function githubRequest<T>(endpoint: string, token: string, method: string 
     );
   }
 
+  // Starting a workflow answers 204 with no body to parse
+  if (response.status === 204) return undefined as T;
+
   return response.json();
+}
+
+// Reads every page of a list endpoint; GitHub returns only 30 items by default.
+async function githubList<T>(endpoint: string, token: string): Promise<T[]> {
+  const perPage = 100;
+  const items: T[] = [];
+  for (let page = 1; ; page++) {
+    const pageItems: T[] = await githubRequest(
+      `${endpoint}?per_page=${perPage}&page=${page}`,
+      token
+    );
+    items.push(...pageItems);
+    if (pageItems.length < perPage) return items;
+  }
 }
 
 async function triggerDedupeWorkflow(
@@ -150,7 +167,7 @@ Environment Variables:
     );
 
     console.log(`[DEBUG] Fetching comments for issue #${issue.number}...`);
-    const comments: GitHubComment[] = await githubRequest(
+    const comments = await githubList<GitHubComment>(
       `/repos/${owner}/${repo}/issues/${issue.number}/comments`,
       token
     );
@@ -163,7 +180,7 @@ Environment Variables:
       (comment) =>
         comment.body.includes("Found") &&
         comment.body.includes("possible duplicate") &&
-        comment.user.type === "Bot"
+        comment.user?.type === "Bot"
     );
 
     console.log(
