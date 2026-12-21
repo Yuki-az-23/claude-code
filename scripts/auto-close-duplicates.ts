@@ -3,6 +3,7 @@
 declare global {
   var process: {
     env: Record<string, string | undefined>;
+    exitCode?: number;
   };
 }
 
@@ -11,6 +12,7 @@ interface GitHubIssue {
   title: string;
   user: { id: number };
   created_at: string;
+  pull_request?: object;
 }
 
 interface GitHubComment {
@@ -21,7 +23,6 @@ interface GitHubComment {
 }
 
 interface GitHubReaction {
-  user: { id: number };
   content: string;
 }
 
@@ -44,6 +45,20 @@ async function githubRequest<T>(endpoint: string, token: string, method: string 
   }
 
   return response.json();
+}
+
+// Reads every page of a list endpoint; GitHub returns only 30 items by default.
+async function githubList<T>(endpoint: string, token: string): Promise<T[]> {
+  const perPage = 100;
+  const items: T[] = [];
+  for (let page = 1; ; page++) {
+    const pageItems: T[] = await githubRequest(
+      `${endpoint}?per_page=${perPage}&page=${page}`,
+      token
+    );
+    items.push(...pageItems);
+    if (pageItems.length < perPage) return items;
+  }
 }
 
 function extractDuplicateIssueNumber(commentBody: string): number | null {
@@ -70,14 +85,21 @@ async function closeIssueAsDuplicate(
   duplicateOfNumber: number,
   token: string
 ): Promise<void> {
+  // Labels sent when closing would replace the issue's other labels.
+  await githubRequest(
+    `/repos/${owner}/${repo}/issues/${issueNumber}/labels`,
+    token,
+    'POST',
+    { labels: ['duplicate'] }
+  );
+
   await githubRequest(
     `/repos/${owner}/${repo}/issues/${issueNumber}`,
     token,
     'PATCH',
     {
       state: 'closed',
-      state_reason: 'duplicate',
-      labels: ['duplicate']
+      state_reason: 'duplicate'
     }
   );
 
@@ -128,9 +150,9 @@ async function autoCloseDuplicates(): Promise<void> {
     
     if (pageIssues.length === 0) break;
     
-    // Filter for issues created more than 3 days ago
+    // Filter for issues created more than 3 days ago; the endpoint also lists pull requests
     const oldEnoughIssues = pageIssues.filter(issue => 
-      new Date(issue.created_at) <= threeDaysAgo
+      !issue.pull_request && new Date(issue.created_at) <= threeDaysAgo
     );
     
     allIssues.push(...oldEnoughIssues);
@@ -153,7 +175,7 @@ async function autoCloseDuplicates(): Promise<void> {
     );
 
     console.log(`[DEBUG] Fetching comments for issue #${issue.number}...`);
-    const comments: GitHubComment[] = await githubRequest(
+    const comments = await githubList<GitHubComment>(
       `/repos/${owner}/${repo}/issues/${issue.number}/comments`,
       token
     );
@@ -217,7 +239,7 @@ async function autoCloseDuplicates(): Promise<void> {
     console.log(
       `[DEBUG] Issue #${issue.number} - checking reactions on duplicate comment...`
     );
-    const reactions: GitHubReaction[] = await githubRequest(
+    const reactions = await githubList<GitHubReaction>(
       `/repos/${owner}/${repo}/issues/comments/${lastDupeComment.id}/reactions`,
       token
     );
@@ -225,17 +247,17 @@ async function autoCloseDuplicates(): Promise<void> {
       `[DEBUG] Issue #${issue.number} - duplicate comment has ${reactions.length} reactions`
     );
 
-    const authorThumbsDown = reactions.some(
-      (reaction) =>
-        reaction.user.id === issue.user.id && reaction.content === "-1"
+    // The duplicate comment promises that any thumbs-down prevents closing.
+    const hasThumbsDown = reactions.some(
+      (reaction) => reaction.content === "-1"
     );
     console.log(
-      `[DEBUG] Issue #${issue.number} - author thumbs down reaction: ${authorThumbsDown}`
+      `[DEBUG] Issue #${issue.number} - thumbs down reaction: ${hasThumbsDown}`
     );
 
-    if (authorThumbsDown) {
+    if (hasThumbsDown) {
       console.log(
-        `[DEBUG] Issue #${issue.number} - author disagreed with duplicate detection, skipping`
+        `[DEBUG] Issue #${issue.number} - someone disagreed with duplicate detection, skipping`
       );
       continue;
     }
@@ -263,6 +285,7 @@ async function autoCloseDuplicates(): Promise<void> {
       console.error(
         `[ERROR] Failed to close issue #${issue.number} as duplicate: ${error}`
       );
+      process.exitCode = 1;
     }
   }
 
@@ -271,7 +294,10 @@ async function autoCloseDuplicates(): Promise<void> {
   );
 }
 
-autoCloseDuplicates().catch(console.error);
+autoCloseDuplicates().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
 
 // Make it a module
 export {};

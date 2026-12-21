@@ -3,6 +3,7 @@
 declare global {
   var process: {
     env: Record<string, string | undefined>;
+    exitCode?: number;
   };
 }
 
@@ -196,6 +197,7 @@ Environment Variables:
       console.error(
         `[ERROR] Failed to trigger workflow for issue #${issue.number}: ${error}`
       );
+      process.exitCode = 1;
     }
 
     // Add a delay between workflow triggers to avoid overwhelming the system
@@ -207,7 +209,10 @@ Environment Variables:
   );
 }
 
-backfillDuplicateComments().catch(console.error);
+backfillDuplicateComments().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
 
 // Make it a module
 export {};
