@@ -10,31 +10,40 @@ jobs:
     permissions:
       issues: read
     steps:
-      - name: Log issue creation to Statsig
+      - name: Log issue event to Statsig
         env:
           STATSIG_API_KEY: ${{ secrets.STATSIG_API_KEY }}
+          ACTION: ${{ github.event.action }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           REPO: ${{ github.repository }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           AUTHOR: ${{ github.event.issue.user.login }}
           CREATED_AT: ${{ github.event.issue.created_at }}
         run: |
-          # All values are now safely passed via environment variables
-          # No direct templating in the shell script to prevent injection attacks
-          
-          curl -X POST "https://events.statsigapi.net/v1/log_event" \
+          if [ -z "$STATSIG_API_KEY" ]; then
+            echo "STATSIG_API_KEY not found, skipping Statsig logging"
+            exit 0
+          fi
+
+          case "$ACTION" in
+            opened) EVENT_NAME=github_issue_created ;;
+            *) EVENT_NAME="github_issue_$ACTION" ;;
+          esac
+
+          # Values come from the environment, and jq quotes them for JSON
+          jq -n --arg event_name "$EVENT_NAME" '{
+            events: [{
+              eventName: $event_name,
+              metadata: {
+                issue_number: env.ISSUE_NUMBER,
+                repository: env.REPO,
+                title: env.ISSUE_TITLE,
+                author: env.AUTHOR,
+                created_at: env.CREATED_AT
+              },
+              time: (now | floor * 1000)
+            }]
+          }' | curl -sS --fail-with-body -X POST "https://events.statsigapi.net/v1/log_event" \
             -H "Content-Type: application/json" \
             -H "statsig-api-key: $STATSIG_API_KEY" \
-            -d '{
-              "events": [{
-                "eventName": "github_issue_created",
-                "metadata": {
-                  "issue_number": "'"$ISSUE_NUMBER"'",
-                  "repository": "'"$REPO"'",
-                  "title": "'"$(echo "$ISSUE_TITLE" | sed "s/\"/\\\\\"/g")"'",
-                  "author": "'"$AUTHOR"'",
-                  "created_at": "'"$CREATED_AT"'"
-                },
-                "time": '"$(date +%s)000"'
-              }]
-            }'
+            --data-binary @-
