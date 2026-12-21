@@ -3,6 +3,7 @@ import { cutHunks } from '../cut-hunks'
 import { hunkOf } from '../hunk-of'
 import { LARGE_FILE_HUNKS } from '../large-file-hunks'
 import type Types from '../types'
+import { FILE_HEADER_START } from './file-header-start'
 import { HUNK_HEADER } from './hunk-header'
 import { isBodyLine } from './is-body-line'
 
@@ -11,7 +12,8 @@ import { isBodyLine } from './is-body-line'
  * MAX_LINES_PER_FILE lines in all, as the built-in panel parses one file.
  *
  * Past MAX_DIFF_BYTES there are no hunks and `isLarge` is set; everything
- * before the first hunk header is the file's header.
+ * before the first hunk header is the file's header. A file that changed type
+ * has two patches, so a hunk also ends where the next patch opens.
  *
  * @param stdout the command's standard output for that one path
  * @returns the parsed body
@@ -27,12 +29,24 @@ export function parseFileDiff(stdout: string): Types.FileHunks {
     HUNK_HEADER.test(row) ? [at] : [],
   )
 
+  const patchRows = rows.flatMap((row, at) =>
+    row.startsWith(FILE_HEADER_START) ? [at] : [],
+  )
+
   return {
     ...cutHunks(
       headerRows.map((at, ordinal) =>
         hunkOf(
           HUNK_HEADER.exec(rows[at] ?? '')?.groups,
-          rows.slice(at + 1, headerRows[ordinal + 1]).filter(isBodyLine),
+          rows
+            .slice(
+              at + 1,
+              Math.min(
+                headerRows[ordinal + 1] ?? rows.length,
+                patchRows.find(opened => opened > at) ?? rows.length,
+              ),
+            )
+            .filter(isBodyLine),
         ),
       ),
     ),
