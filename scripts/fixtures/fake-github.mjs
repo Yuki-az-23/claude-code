@@ -36,7 +36,10 @@ globalThis.fetch = async (url, { method = "GET", body } = {}) => {
   if (path.endsWith("/comments")) return reply(pageOf(world.comments, searchParams));
   if (path.endsWith("/issues")) {
     const label = searchParams.get("labels");
-    const listed = world.issues.filter((i) => !label || i.labels.some((l) => l.name === label));
+    const isAnyState = searchParams.get("state") === "all";
+    const listed = world.issues.filter(
+      (i) => (isAnyState || i.state !== "closed") && (!label || i.labels.some((l) => l.name === label))
+    );
     return reply(pageOf(listed, searchParams));
   }
   // One issue, which may have changed since it was listed.
