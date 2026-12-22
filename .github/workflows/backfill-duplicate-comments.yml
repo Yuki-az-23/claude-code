@@ -49,6 +49,8 @@ jobs:
         run: bun run scripts/backfill-duplicate-comments.ts
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPOSITORY_NAME: ${{ github.event.repository.name }}
           DAYS_BACK: ${{ inputs.days_back }}
           MAX_ISSUES: ${{ inputs.max_issues }}
           BEFORE_ISSUE: ${{ inputs.before_issue }}
