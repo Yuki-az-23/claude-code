@@ -1,0 +1,35 @@
+# Runs the tests of the scripts that the issue workflows and the security check use.
+name: Script tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  script-tests:
+    name: Test scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+
+      # Node 24 runs TypeScript files as they are.
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Test the issue scripts
+        run: node --test scripts/*.test.ts
+
+      - name: Test the workflow security check
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/test_check_workflow_hardening.py
