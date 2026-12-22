@@ -9,6 +9,15 @@ on:
         required: false
         default: '90'
         type: string
+      max_issues:
+        description: 'Most issues to check in this run (each one can be a paid Claude run)'
+        required: false
+        default: '50'
+        type: string
+      before_issue:
+        description: 'Only check issues below this number, to continue an earlier run'
+        required: false
+        type: string
       dry_run:
         description: 'Dry run mode (true to only log what would be done)'
         required: false
@@ -41,4 +50,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DAYS_BACK: ${{ inputs.days_back }}
+          MAX_ISSUES: ${{ inputs.max_issues }}
+          BEFORE_ISSUE: ${{ inputs.before_issue }}
           DRY_RUN: ${{ inputs.dry_run }}

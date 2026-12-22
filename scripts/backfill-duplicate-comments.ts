@@ -15,6 +15,7 @@ interface GitHubIssue {
   user: { id: number };
   created_at: string;
   closed_at?: string;
+  pull_request?: object;
 }
 
 interface GitHubComment {
@@ -62,6 +63,37 @@ async function githubList<T>(endpoint: string, token: string): Promise<T[]> {
   }
 }
 
+// Newest first. A generator, so no more pages are read once the caller stops.
+async function* openIssuesSince(owner: string, repo: string, cutoff: Date, token: string): AsyncGenerator<GitHubIssue> {
+  const perPage = 100;
+  // An issue opened during the run moves the rest down a place, which would
+  // repeat one on the next page.
+  const seen = new Set<number>();
+  for (let page = 1; ; page++) {
+    const pageIssues: GitHubIssue[] = await githubRequest(
+      `/repos/${owner}/${repo}/issues?state=open&per_page=${perPage}&page=${page}&sort=created&direction=desc`,
+      token
+    );
+    for (const issue of pageIssues) {
+      if (new Date(issue.created_at) < cutoff) return;
+      if (issue.pull_request || seen.has(issue.number)) continue;
+      seen.add(issue.number);
+      yield issue;
+    }
+    if (pageIssues.length < perPage) return;
+  }
+}
+
+// Throws on anything but a whole number above 0, so that a typo can't widen the run.
+function positiveIntegerSetting(name: string, fallback: number): number {
+  const value = process.env[name];
+  if (!value) return fallback;
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new Error(`${name} must be a whole number above 0, got "${value}"`);
+  }
+  return Number(value);
+}
+
 async function triggerDedupeWorkflow(
   owner: string,
   repo: string,
@@ -100,71 +132,43 @@ Usage:
 Environment Variables:
   GITHUB_TOKEN - GitHub personal access token with repo and actions permissions (required)
   DRY_RUN - Set to "false" to actually trigger workflows (default: true for safety)
-  MAX_ISSUE_NUMBER - Only process issues with numbers less than this value (default: 4050)`);
+  DAYS_BACK - Only process issues opened in the last this many days (default: 90)
+  MAX_ISSUES - Trigger at most this many workflows; each one can be a paid Claude run (default: 50)
+  BEFORE_ISSUE - Only process issues with numbers less than this value, to continue an earlier run`);
   }
   console.log("[DEBUG] GitHub token found");
 
   const owner = "anthropics";
   const repo = "claude-code";
   const dryRun = process.env.DRY_RUN !== "false";
-  const maxIssueNumber = parseInt(process.env.MAX_ISSUE_NUMBER || "4050", 10);
-  const minIssueNumber = parseInt(process.env.MIN_ISSUE_NUMBER || "1", 10);
-  
+  const daysBack = positiveIntegerSetting("DAYS_BACK", 90);
+  const maxIssues = positiveIntegerSetting("MAX_ISSUES", 50);
+  const beforeIssue = positiveIntegerSetting("BEFORE_ISSUE", Infinity);
+  const cutoff = new Date(Date.now() - daysBack * 24 * 60 * 60 * 1000);
+
   console.log(`[DEBUG] Repository: ${owner}/${repo}`);
   console.log(`[DEBUG] Dry run mode: ${dryRun}`);
-  console.log(`[DEBUG] Looking at issues between #${minIssueNumber} and #${maxIssueNumber}`);
-
-  console.log(`[DEBUG] Fetching issues between #${minIssueNumber} and #${maxIssueNumber}...`);
-  const allIssues: GitHubIssue[] = [];
-  let page = 1;
-  const perPage = 100;
-  
-  while (true) {
-    const pageIssues: GitHubIssue[] = await githubRequest(
-      `/repos/${owner}/${repo}/issues?state=all&per_page=${perPage}&page=${page}&sort=created&direction=desc`,
-      token
-    );
-    
-    if (pageIssues.length === 0) break;
-    
-    // Filter to only include issues within the specified range
-    const filteredIssues = pageIssues.filter(issue => 
-      issue.number >= minIssueNumber && issue.number < maxIssueNumber
-    );
-    allIssues.push(...filteredIssues);
-    
-    // If the oldest issue in this page is still above our minimum, we need to continue
-    // but if the oldest issue is below our minimum, we can stop
-    const oldestIssueInPage = pageIssues[pageIssues.length - 1];
-    if (oldestIssueInPage && oldestIssueInPage.number >= maxIssueNumber) {
-      console.log(`[DEBUG] Oldest issue in page #${page} is #${oldestIssueInPage.number}, continuing...`);
-    } else if (oldestIssueInPage && oldestIssueInPage.number < minIssueNumber) {
-      console.log(`[DEBUG] Oldest issue in page #${page} is #${oldestIssueInPage.number}, below minimum, stopping`);
-      break;
-    } else if (filteredIssues.length === 0 && pageIssues.length > 0) {
-      console.log(`[DEBUG] No issues in page #${page} are in range #${minIssueNumber}-#${maxIssueNumber}, continuing...`);
-    }
-    
-    page++;
-    
-    // Safety limit to avoid infinite loops
-    if (page > 200) {
-      console.log("[DEBUG] Reached page limit, stopping pagination");
-      break;
-    }
-  }
-  
-  console.log(`[DEBUG] Found ${allIssues.length} issues between #${minIssueNumber} and #${maxIssueNumber}`);
+  console.log(`[DEBUG] Looking at open issues from the last ${daysBack} days, at most ${maxIssues} without a duplicate comment`);
 
   let processedCount = 0;
   let candidateCount = 0;
   let triggeredCount = 0;
+  let lastCandidate = 0;
 
-  for (const issue of allIssues) {
+  for await (const issue of openIssuesSince(owner, repo, cutoff, token)) {
+    if (issue.number >= beforeIssue) continue;
+
+    // Claude comments only on duplicates, so starting over would pay again for
+    // the issues that had none.
+    if (candidateCount >= maxIssues) {
+      console.log(
+        `[INFO] Stopped at the limit of ${maxIssues}. To continue, run again with before_issue set to ${lastCandidate}`
+      );
+      break;
+    }
+
     processedCount++;
-    console.log(
-      `[DEBUG] Processing issue #${issue.number} (${processedCount}/${allIssues.length}): ${issue.title}`
-    );
+    console.log(`[DEBUG] Processing issue #${issue.number}: ${issue.title}`);
 
     console.log(`[DEBUG] Fetching comments for issue #${issue.number}...`);
     const comments = await githubList<GitHubComment>(
@@ -195,7 +199,11 @@ Environment Variables:
       continue;
     }
 
+    // Add a delay between workflow triggers to avoid overwhelming the system
+    if (candidateCount > 0) await new Promise(resolve => setTimeout(resolve, 1000));
+
     candidateCount++;
+    lastCandidate = issue.number;
     const issueUrl = `https://github.com/${owner}/${repo}/issues/${issue.number}`;
     
     try {
@@ -216,9 +224,6 @@ Environment Variables:
       );
       process.exitCode = 1;
     }
-
-    // Add a delay between workflow triggers to avoid overwhelming the system
-    await new Promise(resolve => setTimeout(resolve, 1000));
   }
 
   console.log(
