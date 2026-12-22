@@ -1,14 +1,17 @@
 import Lists from '../../../lists'
 import Patterns from '../../patterns'
 import type Types from '../../types'
+import { isOneTable } from '../is-one-table'
 import { bracketedBlockOf } from './bracketed-block-of'
 import { parsedJson } from './parsed-json'
+import { streamedValues } from './streamed-values'
 
 /**
  * Reads JSON from the whole, then from one block, then line by line.
  *
  * The block runs from the first lone bracket to the last: pretty-printed
- * JSON in prose.
+ * JSON in prose. Several such blocks count only as the rows of one table:
+ * other blocks may stand beside a table in plain text.
  *
  * @param text the text, with no invisible codes
  * @returns the values found, and how many record lines do not parse
@@ -25,6 +28,12 @@ export function jsonValuesIn(text: string): Types.JsonValues {
 
   if (blockValue !== undefined) {
     return { values: [blockValue], unparsedLines: 0 }
+  }
+
+  const streamed = streamedValues(lines)
+
+  if (streamed !== undefined && isOneTable(streamed)) {
+    return { values: streamed, unparsedLines: 0 }
   }
 
   const jsonLines = lines.filter(line => Patterns.JSON_LINE.test(line))

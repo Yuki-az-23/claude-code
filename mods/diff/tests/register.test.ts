@@ -1229,6 +1229,57 @@ describe('register', () => {
     expect(immediate).toEqual([false, true])
   })
 
+  for (const isDocked of [true, false]) {
+    const title = isDocked
+      ? 'a kept pane registers /diff as immediate once it is docked'
+      : 'a kept pane drawn as the dialog leaves /diff waiting for the turn'
+
+    test(title, async ($, on) => {
+      const immediate: boolean[] = []
+
+      on('command.register', { name: 'diff' }, ($, e, next) => {
+        immediate.push(e.immediate === true)
+
+        return next(e)
+      })
+
+      Fixtures.inRepository(on, Fixtures.REPOSITORY, {
+        isLeftUnseen: () => true,
+      })
+
+      await $.session.start(Fixtures.SESSION)
+      await $.command.run(Fixtures.DIFF)
+
+      const pane = isDocked ? Fixtures.PANE : Fixtures.INLINE_PANE
+      await $.ui.render(pane)
+      await $.ui.render(pane)
+
+      expect(immediate).toEqual(isDocked ? [false, true] : [false])
+    })
+  }
+
+  test('a kept pane drawn as the dialog registers once it docks', async ($, on) => {
+    const immediate: boolean[] = []
+
+    on('command.register', { name: 'diff' }, ($, e, next) => {
+      immediate.push(e.immediate === true)
+
+      return next(e)
+    })
+
+    Fixtures.inRepository(on, Fixtures.REPOSITORY, {
+      isLeftUnseen: () => true,
+    })
+
+    await $.session.start(Fixtures.SESSION)
+    await $.command.run(Fixtures.DIFF)
+    await $.ui.render(Fixtures.INLINE_PANE)
+    await $.ui.render(Fixtures.PANE)
+    await $.ui.render(Fixtures.PANE)
+
+    expect(immediate).toEqual([false, true])
+  })
+
   test('a /diff typed while one is still opening does nothing', async ($, on) => {
     const world = slowGitWorld(on, Fixtures.REPOSITORY)
 
