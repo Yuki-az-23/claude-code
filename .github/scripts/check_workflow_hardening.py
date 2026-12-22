@@ -2,6 +2,7 @@
 """Fail if a workflow job that calls Claude, or .github/egress-firewall.yaml, breaks a rule in CLAUDE.md,
 "Security hardening for GitHub Actions". Run from the repository root. A job calls Claude when it runs the
 Claude Code action, or when it or a local action it uses mentions ANTHROPIC_FEDERATION_RULE_ID.
+Local actions are followed at any depth.
 """
 
 import json
@@ -25,6 +26,11 @@ MODEL_VERSION = re.compile(
     r"claude-(?:(?:opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?"
     r"|(\d+)(?:-(\d{1,2}))?-(?:opus|sonnet|haiku))(?![\d.])"
 )
+
+# ${{ inputs.name }} in a local action, and any other expression that uses an input.
+INPUT_REFERENCE = re.compile(r"\$\{\{\s*inputs\.([\w-]+)\s*\}\}", re.IGNORECASE)
+INPUT_EXPRESSION = re.compile(r"\$\{\{(?:(?!\}\}).)*\binputs\b", re.IGNORECASE | re.DOTALL)
+UNCLEAR_INPUT = "<unclear-input>"
 
 # Key: "<workflow file name>:<job id>". Value: why that job is exempt from the table's rule.
 EXEMPT_FROM_FIREWALL_RUNNER: dict[str, str] = {}
@@ -80,8 +86,14 @@ def load_local_action(uses: str):
     return None
 
 
-def steps_of(job: dict) -> list[dict]:
-    return [step for step in job.get("steps") or [] if isinstance(step, dict)]
+def steps_of(job) -> list[dict]:
+    """The steps of a job, or of the 'runs' of a composite action."""
+    steps = job.get("steps") if isinstance(job, dict) else None
+    return [step for step in steps if isinstance(step, dict)] if isinstance(steps, list) else []
+
+
+def mapping(value) -> dict:
+    return value if isinstance(value, dict) else {}
 
 
 def runs_claude_code_action(step: dict) -> bool:
@@ -91,29 +103,84 @@ def runs_claude_code_action(step: dict) -> bool:
     if uses.lower().startswith(CLAUDE_ACTIONS):
         return True
     action = load_local_action(uses)
-    return action is not None and "claude_args" in (action.get("inputs") or {})
+    return action is not None and "claude_args" in mapping(action.get("inputs"))
+
+
+def input_values(action: dict, step: dict) -> dict[str, str]:
+    """What each input of a local action is when the step uses it. Names ignore case."""
+    values = {
+        str(name).lower(): mapping(spec).get("default")
+        for name, spec in mapping(action.get("inputs")).items()
+    }
+    values |= {str(name).lower(): value for name, value in mapping(step.get("with")).items()}
+    return {name: "" if value is None else str(value) for name, value in values.items()}
+
+
+def with_inputs(node, values: dict[str, str]):
+    """The node with each ${{ inputs.name }} in its strings replaced by the input's value."""
+    if isinstance(node, dict):
+        return {key: with_inputs(value, values) for key, value in node.items()}
+    if isinstance(node, list):
+        return [with_inputs(item, values) for item in node]
+    if not isinstance(node, str):
+        return node
+    text = INPUT_REFERENCE.sub(lambda match: values.get(match[1].lower(), ""), node)
+    # Looked for in the node itself: a value may hold an expression of the workflow's own.
+    is_unclear = INPUT_EXPRESSION.search(INPUT_REFERENCE.sub("", node))
+    return f"{text} {UNCLEAR_INPUT}" if is_unclear else text
+
+
+def claude_steps(steps: list[dict], env: dict, inside: tuple[str, ...] = ()):
+    """Each step that runs the Claude Code action, as (the local actions it is inside, outermost
+    first; the step, with their inputs filled in; the env it inherits). A local action that
+    accepts claude_args is itself such a step, and so is each one inside it."""
+    for step in steps:
+        uses = str(step.get("uses", ""))
+        if runs_claude_code_action(step):
+            yield inside, step, env
+        action = None if uses in inside else load_local_action(uses)
+        if action:
+            inner = with_inputs(steps_of(action.get("runs")), input_values(action, step))
+            yield from claude_steps(inner, {**env, **mapping(step.get("env"))}, (*inside, uses))
+
+
+def local_actions(steps: list[dict], seen: set[str]):
+    """Each local action the steps use, directly or through another, once."""
+    for step in steps:
+        uses = str(step.get("uses", ""))
+        if uses in seen:
+            continue
+        seen.add(uses)
+        action = load_local_action(uses)
+        if action:
+            yield uses, action
+            yield from local_actions(steps_of(action.get("runs")), seen)
 
 
 def job_calls_claude(job: dict) -> bool:
-    if contains_marker(job):
-        return True
-    for step in steps_of(job):
-        if runs_claude_code_action(step):
-            return True
-        action = load_local_action(str(step.get("uses", "")))
-        if action is not None and contains_marker(action):
-            return True
-    return False
+    return (
+        contains_marker(job)
+        or any(claude_steps(steps_of(job), {}))
+        or any(contains_marker(action) for _, action in local_actions(steps_of(job), set()))
+    )
 
 
 def permission_mode_problem(step: dict, exempt: bool, inherited_env: dict) -> str | None:
     """The message for a step whose permission mode is wrong, or None if it is right.
 
     A step must set auto mode, on a model that supports it. A step of a job in
-    EXEMPT_FROM_AUTO_MODE must set no mode at all. inherited_env is the workflow's and the
-    job's 'env'.
+    EXEMPT_FROM_AUTO_MODE must set no mode at all. inherited_env is the 'env' of
+    the workflow, the job and the steps that use the local actions the step is inside.
     """
     inputs = step.get("with") or {}
+    env = {**inherited_env, **(step.get("env") or {})}
+    for name, value in {**inputs, "ANTHROPIC_MODEL": env.get("ANTHROPIC_MODEL")}.items():
+        if name in ("claude_args", "model", "settings", "ANTHROPIC_MODEL"):
+            if UNCLEAR_INPUT in str(value):
+                return (
+                    f"this check cannot work out '{name}'. Inside a local action, use an input "
+                    "only as '${{ inputs.name }}'"
+                )
     lines = str(inputs.get("claude_args", "")).splitlines()
     text = " ".join(line for line in lines if not line.strip().startswith("#"))
     try:
@@ -150,7 +217,6 @@ def permission_mode_problem(step: dict, exempt: bool, inherited_env: dict) -> st
                 f"'claude_args' has '--permission-mode {mode}'. "
                 "Change it to '--permission-mode auto'"
             )
-    env = {**inherited_env, **(step.get("env") or {})}
     models = [
         ("the step's 'model'", inputs.get("model", "")),
         ("ANTHROPIC_MODEL", env.get("ANTHROPIC_MODEL", "")),
@@ -263,14 +329,20 @@ def check_job(file_name: str, job_id: str, job: dict, workflow_env: dict) -> lis
         errors.append(
             f"{where} mentions 'defaultMode': settings must not set a permission mode. {HELP}"
         )
+    for uses, action in local_actions(steps_of(job), set()):
+        if "defaultMode" in json.dumps(action, default=str):
+            errors.append(
+                f"{where} uses {uses}, which mentions 'defaultMode': settings must not set a "
+                f"permission mode. {HELP}"
+            )
+    job_env = {**workflow_env, **(job.get("env") or {})}
     for index, step in enumerate(steps_of(job), start=1):
-        if not runs_claude_code_action(step):
-            continue
-        inherited_env = {**workflow_env, **(job.get("env") or {})}
-        problem = permission_mode_problem(step, exempt, inherited_env)
-        if problem:
-            step_label = f"step '{step['name']}'" if "name" in step else f"step {index}"
-            errors.append(f"{where}, {step_label}: {problem}. {HELP}")
+        step_label = f"step '{step['name']}'" if "name" in step else f"step {index}"
+        for inside, claude_step, inherited_env in claude_steps([step], job_env):
+            problem = permission_mode_problem(claude_step, exempt, inherited_env)
+            if problem:
+                label = ", ".join([step_label, *(f"inside {uses}" for uses in inside)])
+                errors.append(f"{where}, {label}: {problem}. {HELP}")
     return errors
 
 
