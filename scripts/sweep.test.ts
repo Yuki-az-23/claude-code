@@ -46,6 +46,11 @@ test("keeps an issue a person commented on", () => {
   assert.deepEqual(run({ comments }), { status: 0, closed: [] });
 });
 
+test("keeps an issue that is assigned to someone", () => {
+  const assigned = { ...issue(1), assignees: [{ login: "someone" }] };
+  assert.deepEqual(run({ issues: [assigned, issue(2)] }), { status: 0, closed: [2] });
+});
+
 for (const gone of [["/1/events", "/1/comments", "/issues/1"], ["/1/comments", "/issues/1"], ["/issues/1"]]) {
   test(`an issue deleted before ${gone[0]} is read does not stop the sweep`, () => {
     assert.deepEqual(run({ issues: [issue(1), issue(2)], gone }), { status: 0, closed: [2] });
@@ -56,6 +61,7 @@ for (const [change, fields] of Object.entries({
   "lost its label": { labels: [] },
   "was closed": { state: "closed" },
   "was locked": { locked: true },
+  "was assigned": { assignees: [{ login: "someone" }] },
   "gained upvotes": { reactions: { "+1": 1000 } },
 })) {
   test(`keeps an issue that ${change} after it was listed`, () => {
