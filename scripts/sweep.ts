@@ -140,6 +140,7 @@ async function closeExpired(owner: string, repo: string) {
     for (const issue of issues) {
       if (issue.pull_request) continue;
       if (issue.locked) continue;
+      if (issue.assignees?.length > 0) continue;
 
       const thumbsUp = issue.reactions?.["+1"] ?? 0;
       if (thumbsUp >= STALE_UPVOTE_THRESHOLD) continue;
@@ -184,6 +185,7 @@ async function closeExpired(owner: string, repo: string) {
       const isStillDue =
         current.state === "open" &&
         !current.locked &&
+        !(current.assignees?.length > 0) &&
         current.labels?.some((l: any) => l.name === label) &&
         (current.reactions?.["+1"] ?? 0) < STALE_UPVOTE_THRESHOLD &&
         !(label === "stale" && isStaleExempt(current));
