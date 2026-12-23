@@ -159,11 +159,15 @@ Write-Host "Found container ID: $containerId"
 
 # --- Step 5 & 6: Execute command and enter interactive shell inside container ---
 Write-Host "Executing 'claude' command and then starting zsh session inside container $($containerId)..."
+# A shell exits with the code of its last command. The final 'true' hides that code, so
+# a failure here means the session could not be opened or was cut off.
+$sessionCommand = 'claude; zsh; true'
 try {
-    & $Backend exec -it $containerId zsh -c 'claude; exec zsh'
+    & $Backend exec -it $containerId zsh -c $sessionCommand
+    Assert-LastExitCode "$Backend exec"
     Write-Host "Interactive session ended."
 } catch {
-    $displayCommand = "$Backend exec -it $containerId zsh -c 'claude; exec zsh'"
+    $displayCommand = "$Backend exec -it $containerId zsh -c '$sessionCommand'"
     Write-Error "Failed to execute command inside container (Command: $displayCommand): $($_.Exception.Message)"
     exit 1
 }
