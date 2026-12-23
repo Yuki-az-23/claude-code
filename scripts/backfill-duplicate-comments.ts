@@ -134,12 +134,13 @@ Environment Variables:
   DRY_RUN - Set to "false" to actually trigger workflows (default: true for safety)
   DAYS_BACK - Only process issues opened in the last this many days (default: 90)
   MAX_ISSUES - Trigger at most this many workflows; each one can be a paid Claude run (default: 50)
-  BEFORE_ISSUE - Only process issues with numbers less than this value, to continue an earlier run`);
+  BEFORE_ISSUE - Only process issues with numbers less than this value, to continue an earlier run
+  GITHUB_REPOSITORY_OWNER, GITHUB_REPOSITORY_NAME - Repository to work on (default: anthropics, claude-code)`);
   }
   console.log("[DEBUG] GitHub token found");
 
-  const owner = "anthropics";
-  const repo = "claude-code";
+  const owner = process.env.GITHUB_REPOSITORY_OWNER || "anthropics";
+  const repo = process.env.GITHUB_REPOSITORY_NAME || "claude-code";
   const dryRun = process.env.DRY_RUN !== "false";
   const daysBack = positiveIntegerSetting("DAYS_BACK", 90);
   const maxIssues = positiveIntegerSetting("MAX_ISSUES", 50);

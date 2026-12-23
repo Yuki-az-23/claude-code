@@ -96,3 +96,8 @@ for (const settings of [{ DAYS_BACK: "abc" }, { DAYS_BACK: "0" }, { MAX_ISSUES: 
     assertRun(run({}, settings), 1, []);
   });
 }
+
+test("works on the repository it runs in", () => {
+  const { stdout } = run({}, { GITHUB_REPOSITORY_OWNER: "o", GITHUB_REPOSITORY_NAME: "r" });
+  assert.match(stdout, /"path":"\/repos\/o\/r\/actions\/workflows\//);
+});
