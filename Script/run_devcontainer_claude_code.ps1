@@ -140,12 +140,22 @@ try {
 Write-Host "Finding the DevContainer ID..."
 $currentFolder = (Get-Location).Path
 
+# devcontainer 0.86.0 and later label the container with a lowercase drive letter, older
+# versions with the folder as it is. The filter only finds an exact match, so try both.
+$labelFolders = @($currentFolder)
+if ($currentFolder -cmatch '^[A-Z]:') {
+    $labelFolders = @(($currentFolder.Substring(0, 1).ToLowerInvariant() + $currentFolder.Substring(1)), $currentFolder)
+}
+
 try {
-    $containerIds = @(& $Backend ps --filter "label=devcontainer.local_folder=$currentFolder" --format '{{.ID}}')
-    Assert-LastExitCode "$Backend ps"
-    $containerId = $containerIds | Select-Object -First 1
+    foreach ($labelFolder in $labelFolders) {
+        $containerIds = @(& $Backend ps --filter "label=devcontainer.local_folder=$labelFolder" --format '{{.ID}}')
+        Assert-LastExitCode "$Backend ps"
+        $containerId = $containerIds | Select-Object -First 1
+        if ($containerId) { break }
+    }
 } catch {
-    $displayCommand = "$Backend ps --filter `"label=devcontainer.local_folder=$currentFolder`" --format '{{.ID}}'"
+    $displayCommand = "$Backend ps --filter `"label=devcontainer.local_folder=$labelFolder`" --format '{{.ID}}'"
     Write-Error "Failed to get container ID (Command: $displayCommand): $($_.Exception.Message)"
     exit 1
 }
