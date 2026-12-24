@@ -3,15 +3,15 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT = fileURLToPath(new URL("./backfill-duplicate-comments.ts", import.meta.url));
 const FAKE_GITHUB = new URL("./fixtures/fake-github.mjs", import.meta.url).href;
 
-// Anthropic's repository has checked every new issue by itself since then.
-const AUTOMATIC_SINCE = Date.parse("2025-07-29T18:05:36Z");
-const daysBefore = (days: number) => new Date(AUTOMATIC_SINCE - days * 86400000).toISOString();
+const OPENED_BEFORE = "2025-07-29T18:05:36Z";
+const daysBefore = (days: number) => new Date(Date.parse(OPENED_BEFORE) - days * 86400000).toISOString();
 // Higher numbers are newer, as on GitHub.
 const issue = (number: number, days = 10 - number / 100) => ({ number, title: "Crash", state: "open", created_at: daysBefore(days) });
 
@@ -29,6 +29,7 @@ function run(
       ...process.env,
       GITHUB_TOKEN: token,
       DRY_RUN: "false",
+      OPENED_BEFORE,
       ...settings,
       FAKE_GITHUB: JSON.stringify({ issues: [issue(7)], comments: [], ...world }),
     },
@@ -102,7 +103,7 @@ test("a deleted issue does not stop the others", () => {
   assertRun(run({ issues: [issue(9), issue(8), issue(7)], gone: ["/8/comments"] }), 0, [9, 7]);
 });
 
-test("skips issues that were checked when they were opened", () => {
+test("skips issues opened after OPENED_BEFORE", () => {
   assertRun(run({ issues: [issue(9, -1), issue(8, 1)] }), 0, [8]);
 });
 
@@ -128,7 +129,7 @@ test("a dry run doesn't say to continue past issues it only listed", () => {
   assert.match(result.stdout, /same settings and dry_run set to false/);
 });
 
-for (const settings of [{ DAYS_BACK: "abc" }, { DAYS_BACK: "0" }, { MAX_ISSUES: "5x" }, { MAX_ISSUES: "-1" }, { BEFORE_ISSUE: "#8" }, { OPENED_BEFORE: "last week" }, { OPENED_BEFORE: "2025-02-31" }]) {
+for (const settings of [{ DAYS_BACK: "abc" }, { DAYS_BACK: "0" }, { MAX_ISSUES: "5x" }, { MAX_ISSUES: "-1" }, { BEFORE_ISSUE: "#8" }, { OPENED_BEFORE: "" }, { DAYS_BACK: "1000000000" }, { OPENED_BEFORE: "last week" }, { OPENED_BEFORE: "2025-02-31" }]) {
   test(`rejects ${JSON.stringify(settings)} and starts nothing`, () => {
     assertRun(run({}, settings), 1, []);
   });
@@ -137,4 +138,34 @@ for (const settings of [{ DAYS_BACK: "abc" }, { DAYS_BACK: "0" }, { MAX_ISSUES: 
 test("works on the repository it runs in", () => {
   const { stdout } = run({}, { GITHUB_REPOSITORY_OWNER: "o", GITHUB_REPOSITORY_NAME: "r" });
   assert.match(stdout, /"path":"\/repos\/o\/r\/actions\/workflows\//);
+});
+
+test("goes by issue number, so that before_issue never repeats or skips one", () => {
+  // Number 9000 was opened between 8 and 9.
+  const issues = [issue(9), issue(9000, 9.915), issue(8), issue(7)];
+  const first = run({ issues }, { MAX_ISSUES: "1" });
+  assertRun(first, 0, [9000]);
+  assert.match(first.stdout, /before_issue set to 10\b/);
+  assertRun(run({ issues }, { MAX_ISSUES: "1", BEFORE_ISSUE: "10" }), 0, [9]);
+});
+
+test("each start says where to continue if the run is cut off", () => {
+  assert.match(run({}).stdout, /cut off here, continue with before_issue 7$/m);
+});
+
+test("a dry run that can't read comments doesn't say to start for real", () => {
+  const result = run({ failReads: "/7/comments" }, { DRY_RUN: "true" });
+  assertRun(result, 1, []);
+  assert.doesNotMatch(result.stdout, /dry_run set to false/);
+});
+
+test("starts the workflow on main", () => {
+  assert.match(run({}).stdout, /"ref":"main"/);
+});
+
+// The action refuses runs started by a bot unless it is listed, and this script's
+// token makes GitHub's own bot the one that starts them.
+test("the workflow it starts accepts GitHub's bot, and no other", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/claude-dedupe-issues.yml", import.meta.url), "utf8");
+  assert.deepEqual(workflow.match(/^ +allowed_bots:.*$/gm)?.map((line) => line.trim()), ['allowed_bots: "github-actions"']);
 });

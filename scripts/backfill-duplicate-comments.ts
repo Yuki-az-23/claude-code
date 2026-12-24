@@ -25,11 +25,6 @@ interface GitHubComment {
   user: { type: string; id: number } | null;
 }
 
-// When anthropics/claude-code began checking every new issue by itself. Claude
-// comments only on duplicates, so a later issue without a notice was most
-// likely checked already, and checking it again would pay twice.
-const AUTOMATIC_CHECK_SINCE = "2025-07-29T18:05:36Z";
-
 const API = "https://api.github.com";
 
 class GitHubError extends Error {
@@ -79,7 +74,7 @@ async function githubList<T>(endpoint: string, token: string): Promise<T[]> {
   }
 }
 
-// Open issues created from start up to end, newest first. Read oldest first, so
+// Open issues created from start up to end. Read oldest first, so
 // that an old period in a large repository is near the start of the list.
 async function openIssuesBetween(owner: string, repo: string, start: Date, end: Date, token: string): Promise<GitHubIssue[]> {
   const issues: GitHubIssue[] = [];
@@ -90,14 +85,14 @@ async function openIssuesBetween(owner: string, repo: string, start: Date, end: 
     const pageIssues: GitHubIssue[] = await response.json();
     for (const issue of pageIssues) {
       const createdAt = new Date(issue.created_at);
-      if (createdAt >= end) return issues.reverse();
+      if (createdAt >= end) return issues;
       if (createdAt >= start && !issue.pull_request) issues.push(issue);
     }
     // GitHub refuses page numbers above 99, but its own link to the next page goes on.
     const next: string | undefined = response.headers.get("link")?.match(/<([^>]+)>; rel="next"/)?.[1];
     endpoint = next?.startsWith(`${API}/`) ? next.slice(API.length) : undefined;
   }
-  return issues.reverse();
+  return issues;
 }
 
 // Throws on anything but a whole number above 0, so that a typo can't widen the run.
@@ -111,8 +106,8 @@ function positiveIntegerSetting(name: string, fallback: number): number {
 }
 
 // Throws on anything but a real date, with or without a UTC time.
-function dateSetting(name: string, fallback: string): Date {
-  const value = process.env[name] || fallback;
+function dateSetting(name: string): Date {
+  const value = process.env[name] ?? "";
   const date = new Date(value);
   const isDate =
     /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?$/.test(value) &&
@@ -163,7 +158,7 @@ Usage:
 Environment Variables:
   GITHUB_TOKEN - GitHub personal access token with repo and actions permissions (required)
   DRY_RUN - Set to "false" to actually trigger workflows (default: true for safety)
-  OPENED_BEFORE - Only process issues opened before this date (default: ${AUTOMATIC_CHECK_SINCE}, when new issues began to be checked automatically)
+  OPENED_BEFORE - Only process issues opened before this date, like 2025-07-29 (required). Claude comments only on duplicates, so an issue without a comment may have been checked already: pick the date from which this repository's issues have been checked
   DAYS_BACK - Only process issues opened in this many days before OPENED_BEFORE (default: 90)
   MAX_ISSUES - Trigger at most this many workflows; each one can be a paid Claude run (default: 50)
   BEFORE_ISSUE - Only process issues with numbers less than this value, to continue an earlier run
@@ -177,8 +172,9 @@ Environment Variables:
   const daysBack = positiveIntegerSetting("DAYS_BACK", 90);
   const maxIssues = positiveIntegerSetting("MAX_ISSUES", 50);
   const beforeIssue = positiveIntegerSetting("BEFORE_ISSUE", Infinity);
-  const end = dateSetting("OPENED_BEFORE", AUTOMATIC_CHECK_SINCE);
+  const end = dateSetting("OPENED_BEFORE");
   const start = new Date(end.getTime() - daysBack * 24 * 60 * 60 * 1000);
+  if (isNaN(start.getTime())) throw new Error(`DAYS_BACK is too large: ${daysBack}`);
 
   console.log(`[DEBUG] Repository: ${owner}/${repo}`);
   console.log(`[DEBUG] Dry run mode: ${dryRun}`);
@@ -189,18 +185,23 @@ Environment Variables:
   let triggeredCount = 0;
 
   // Nothing was started for this issue yet, so continuing has to include it.
-  const sayWhereToContinue = (issue: GitHubIssue) =>
-    console.log(
-      dryRun
-        ? `[INFO] Nothing was started. To start these, run again with the same settings and dry_run set to false`
-        : `[INFO] To continue, run again with before_issue set to ${issue.number + 1}`
-    );
+  const sayWhereToContinue = (issue: GitHubIssue) => {
+    if (!dryRun) console.log(`[INFO] To continue, run again with before_issue set to ${issue.number + 1}`);
+  };
 
-  for (const issue of await openIssuesBetween(owner, repo, start, end, token)) {
+  // By number, because before_issue is one: a transferred issue can have a higher
+  // number than issues opened after it.
+  const issues = await openIssuesBetween(owner, repo, start, end, token);
+  issues.sort((a, b) => b.number - a.number);
+
+  for (const issue of issues) {
     if (issue.number >= beforeIssue) continue;
 
     if (candidateCount >= maxIssues) {
       console.log(`[INFO] Stopped at the limit of ${maxIssues}`);
+      if (dryRun) {
+        console.log(`[INFO] Nothing was started. To start these, run again with the same settings and dry_run set to false`);
+      }
       sayWhereToContinue(issue);
       break;
     }
@@ -279,6 +280,9 @@ Environment Variables:
   console.log(
     `[DEBUG] Script completed. Processed ${processedCount} issues, found ${candidateCount} candidates without duplicate comments, ${dryRun ? 'would trigger' : 'triggered'} ${triggeredCount} workflows`
   );
+  if (!dryRun && triggeredCount > 0) {
+    console.log(`[INFO] Started is not finished: look at the "Claude Issue Dedupe" runs to see whether they passed`);
+  }
 }
 
 backfillDuplicateComments().catch((error) => {
