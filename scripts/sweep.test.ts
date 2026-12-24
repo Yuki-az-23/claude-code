@@ -22,7 +22,7 @@ const issue = (number: number) => ({
 const LABELED = { event: "labeled", label: { name: "needs-info" }, created_at: daysAgo(20) };
 const mentions = Array.from({ length: 100 }, () => ({ event: "mentioned", created_at: daysAgo(30) }));
 
-function run(world: { issues?: object[]; events?: object[]; comments?: object[]; gone?: string[]; changed?: object[] }) {
+function run(world: { issues?: object[]; events?: object[]; comments?: object[]; gone?: string[]; changed?: object[]; copies?: object; commentsByIssue?: object; early?: object[] }) {
   const { status, stdout } = spawnSync(process.execPath, ["--import", FAKE_GITHUB, SCRIPT], {
     encoding: "utf8",
     env: {
@@ -84,12 +84,31 @@ test("closing issues does not make the sweep skip others", () => {
   assert.equal(run({ issues }).closed.length, 150);
 });
 
+const COMMENTED = [{ user: { type: "User" }, created_at: daysAgo(5) }];
+
 test("assigned issues don't use up the limit on how many are looked at", () => {
-  // Kept small: the whole world is passed in one environment variable.
-  const assigned = Array.from({ length: 1000 }, (_, i) => ({
-    number: i + 10,
-    labels: [{ name: "needs-info" }],
-    assignees: [{}],
-  }));
-  assert.deepEqual(run({ issues: [...assigned, issue(1)] }), { status: 0, closed: [1] });
+  const copies = { count: 1000, issue: { ...issue(0), assignees: [{}] } };
+  assert.deepEqual(run({ copies }), { status: 0, closed: [1] });
+});
+
+test("issues a person commented on don't use up the limit either", () => {
+  const world = { copies: { count: 1000, issue: issue(0) }, comments: COMMENTED, commentsByIssue: { 1: [] } };
+  assert.deepEqual(run(world), { status: 0, closed: [1] });
+});
+
+test("looks at no more than 1,000 other issues with a label", () => {
+  assert.equal(run({ copies: { count: 1005, issue: issue(0) } }).closed.length, 1000);
+});
+
+test("stops at the last page GitHub serves instead of failing", () => {
+  const copies = { count: 9950, issue: { ...issue(0), assignees: [{}] } };
+  assert.deepEqual(run({ copies }), { status: 0, closed: [] });
+});
+
+test("a server error or a rate limit does not stop the sweep", () => {
+  const early = [
+    { request: "GET /repos/o/r/issues/1/events", times: 1, status: 503 },
+    { request: "POST /repos/o/r/issues/1/comments", times: 1, status: 429, headers: { "retry-after": "5" } },
+  ];
+  assert.deepEqual(run({ early }), { status: 0, closed: [1] });
 });

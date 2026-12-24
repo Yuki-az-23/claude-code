@@ -43,6 +43,10 @@ interface World {
   comments?: object[];
   reactions?: object[];
   reactionsByComment?: Record<number, object[]>;
+  commentsByIssue?: Record<number, object[]>;
+  copies?: { count: number; issue: object };
+  lastPageNumber?: number;
+  early?: object[];
   failReads?: boolean;
   failWrites?: boolean;
 }
@@ -54,7 +58,7 @@ async function run(world: World, token = "fake") {
       GITHUB_TOKEN: token,
       GITHUB_REPOSITORY_OWNER: "o",
       GITHUB_REPOSITORY_NAME: "r",
-      FAKE_GITHUB: JSON.stringify({ issues: [issue()], comments: [NOTICE], reactions: [], ...world }),
+      FAKE_GITHUB: JSON.stringify({ issues: [issue()], comments: [NOTICE], reactions: [], changed: [{ number: 5, state: "open" }], ...world }),
     },
   });
   let output = "";
@@ -66,7 +70,8 @@ async function run(world: World, token = "fake") {
     .filter((line) => line.startsWith("WRITE "))
     .map((line) => JSON.parse(line.slice("WRITE ".length)));
   const isClosed = writes.some((w) => w.method === "PATCH" && w.body.state === "closed");
-  return { code, writes, isClosed, output };
+  const closed = writes.filter((w) => w.method === "PATCH").map((w) => Number(w.path.split("/").at(-1)));
+  return { code, writes, isClosed, closed, output };
 }
 
 test("closes an undisputed duplicate and points at the original", async () => {
@@ -154,4 +159,91 @@ test("exits non-zero when an issue could not be closed", async () => {
 
 test("exits non-zero without a token", async () => {
   assert.equal((await run({}, "")).code, 1);
+});
+
+const notice = (target: number) => comment(900, `Found 1 possible duplicate issue:\n\n1. https://github.com/o/r/issues/${target}`, BOT, 10);
+const closedAs = (target: number) => comment(950, `This issue has been automatically closed as a duplicate of #${target}.`, BOT, 5);
+const open = (number: number) => issue({ number, state: "open", created_at: daysAgo(100 - number) });
+const closedDuplicate = (number: number) => ({ ...open(number), state: "closed", state_reason: "duplicate" });
+
+test("of two issues that name each other, one stays open", async () => {
+  const { code, closed } = await run({ issues: [open(7), open(8)], commentsByIssue: { 7: [notice(8)], 8: [notice(7)] } });
+  assert.deepEqual({ code, closed }, { code: 0, closed: [8] });
+});
+
+test("of three issues that name each other in a circle, one stays open", async () => {
+  const commentsByIssue = { 7: [notice(8)], 8: [notice(9)], 9: [notice(7)] };
+  const { closed } = await run({ issues: [open(7), open(8), open(9)], commentsByIssue });
+  assert.deepEqual(closed, [9, 8]);
+});
+
+test("closes a duplicate of a duplicate when the original is another issue", async () => {
+  const issues = [open(5), closedDuplicate(6), open(7)];
+  const { closed } = await run({ issues, commentsByIssue: { 5: [], 6: [closedAs(5)], 7: [notice(6)] } });
+  assert.deepEqual(closed, [7]);
+});
+
+for (const [why, issues] of Object.entries({
+  "was closed as a duplicate by hand": [open(7), closedDuplicate(6)],
+  "is gone": [open(7)],
+})) {
+  test(`stays open when the issue it names ${why}`, async () => {
+    const { code, closed } = await run({ issues, commentsByIssue: { 6: [], 7: [notice(6)] } });
+    assert.deepEqual({ code, closed }, { code: 0, closed: [] });
+  });
+}
+
+test("stays open when the notice names the issue itself", async () => {
+  assert.deepEqual((await run({ issues: [open(7)], comments: [notice(7)] })).closed, []);
+});
+
+test("reaches old issues behind thousands of newer ones", async () => {
+  const copies = { count: 2100, issue: { ...open(1), created_at: daysAgo(4), comments: 0 } };
+  assert.deepEqual((await run({ copies, lastPageNumber: 5 })).closed, [1]);
+});
+
+test("closes at most 100 issues in one run", async () => {
+  const { closed } = await run({ copies: { count: 105, issue: open(1) }, issues: [] });
+  assert.equal(closed.length, 100);
+});
+
+const FIRST_LIST = "GET /repos/o/r/issues";
+
+test("waits as long as GitHub asks and tries again", async () => {
+  const early = [{ request: FIRST_LIST, times: 1, status: 403, headers: { "retry-after": "30" } }];
+  const { code, closed, output } = await run({ early });
+  assert.deepEqual({ code, closed }, { code: 0, closed: [1] });
+  assert.match(output, /WAIT 30000$/m);
+});
+
+test("waits until the hourly limit is reset", async () => {
+  const reset = String(Math.floor(Date.now() / 1000) + 600);
+  const headers = { "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset };
+  const { closed, output } = await run({ early: [{ request: FIRST_LIST, times: 1, status: 403, headers }] });
+  assert.deepEqual(closed, [1]);
+  const waited = Number(output.match(/WAIT (\d+)/)?.[1]);
+  assert.ok(waited > 550_000 && waited < 610_000, `waited ${waited}`);
+});
+
+test("waits a minute when a limit gives no time", async () => {
+  const early = [{ request: FIRST_LIST, times: 1, status: 403, message: "You have exceeded a secondary rate limit" }];
+  assert.match((await run({ early })).output, /WAIT 60000$/m);
+});
+
+test("tries a read again after a server error, but gives up in the end", async () => {
+  assert.deepEqual((await run({ early: [{ request: FIRST_LIST, times: 2, status: 503 }] })).closed, [1]);
+  assert.equal((await run({ early: [{ request: FIRST_LIST, times: 50, status: 503 }] })).code, 1);
+});
+
+test("does not post a comment again after a server error, which may have posted it", async () => {
+  const early = [{ request: "POST /repos/o/r/issues/1/comments", times: 1, status: 502 }];
+  const { code, writes } = await run({ early });
+  assert.equal(code, 1);
+  assert.equal(writes.filter((w) => w.path.endsWith("/comments")).length, 0);
+});
+
+test("does not wait when permission is refused", async () => {
+  const { code, output } = await run({ early: [{ request: FIRST_LIST, times: 1, status: 403, message: "Resource not accessible" }] });
+  assert.equal(code, 1);
+  assert.doesNotMatch(output, /WAIT/);
 });
