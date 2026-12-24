@@ -25,8 +25,23 @@ interface GitHubComment {
   user: { type: string; id: number } | null;
 }
 
-async function githubRequest<T>(endpoint: string, token: string, method: string = 'GET', body?: any): Promise<T> {
-  const response = await fetch(`https://api.github.com${endpoint}`, {
+// When anthropics/claude-code began checking every new issue by itself. Claude
+// comments only on duplicates, so a later issue without a notice was most
+// likely checked already, and checking it again would pay twice.
+const AUTOMATIC_CHECK_SINCE = "2025-07-29T18:05:36Z";
+
+const API = "https://api.github.com";
+
+class GitHubError extends Error {
+  status: number;
+  constructor(response: Response) {
+    super(`GitHub API request failed: ${response.status} ${response.statusText}`);
+    this.status = response.status;
+  }
+}
+
+async function githubFetch(endpoint: string, token: string, method: string = 'GET', body?: any): Promise<Response> {
+  const response = await fetch(`${API}${endpoint}`, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -37,11 +52,12 @@ async function githubRequest<T>(endpoint: string, token: string, method: string 
     ...(body && { body: JSON.stringify(body) }),
   });
 
-  if (!response.ok) {
-    throw new Error(
-      `GitHub API request failed: ${response.status} ${response.statusText}`
-    );
-  }
+  if (!response.ok) throw new GitHubError(response);
+  return response;
+}
+
+async function githubRequest<T>(endpoint: string, token: string, method: string = 'GET', body?: any): Promise<T> {
+  const response = await githubFetch(endpoint, token, method, body);
 
   // Starting a workflow answers 204 with no body to parse
   if (response.status === 204) return undefined as T;
@@ -63,25 +79,25 @@ async function githubList<T>(endpoint: string, token: string): Promise<T[]> {
   }
 }
 
-// Newest first. A generator, so no more pages are read once the caller stops.
-async function* openIssuesSince(owner: string, repo: string, cutoff: Date, token: string): AsyncGenerator<GitHubIssue> {
-  const perPage = 100;
-  // An issue opened during the run moves the rest down a place, which would
-  // repeat one on the next page.
-  const seen = new Set<number>();
-  for (let page = 1; ; page++) {
-    const pageIssues: GitHubIssue[] = await githubRequest(
-      `/repos/${owner}/${repo}/issues?state=open&per_page=${perPage}&page=${page}&sort=created&direction=desc`,
-      token
-    );
+// Open issues created from start up to end, newest first. Read oldest first, so
+// that an old period in a large repository is near the start of the list.
+async function openIssuesBetween(owner: string, repo: string, start: Date, end: Date, token: string): Promise<GitHubIssue[]> {
+  const issues: GitHubIssue[] = [];
+  let endpoint: string | undefined =
+    `/repos/${owner}/${repo}/issues?state=open&per_page=100&sort=created&direction=asc`;
+  while (endpoint) {
+    const response = await githubFetch(endpoint, token);
+    const pageIssues: GitHubIssue[] = await response.json();
     for (const issue of pageIssues) {
-      if (new Date(issue.created_at) < cutoff) return;
-      if (issue.pull_request || seen.has(issue.number)) continue;
-      seen.add(issue.number);
-      yield issue;
+      const createdAt = new Date(issue.created_at);
+      if (createdAt >= end) return issues.reverse();
+      if (createdAt >= start && !issue.pull_request) issues.push(issue);
     }
-    if (pageIssues.length < perPage) return;
+    // GitHub refuses page numbers above 99, but its own link to the next page goes on.
+    const next: string | undefined = response.headers.get("link")?.match(/<([^>]+)>; rel="next"/)?.[1];
+    endpoint = next?.startsWith(`${API}/`) ? next.slice(API.length) : undefined;
   }
+  return issues.reverse();
 }
 
 // Throws on anything but a whole number above 0, so that a typo can't widen the run.
@@ -92,6 +108,21 @@ function positiveIntegerSetting(name: string, fallback: number): number {
     throw new Error(`${name} must be a whole number above 0, got "${value}"`);
   }
   return Number(value);
+}
+
+// Throws on anything but a real date, with or without a UTC time.
+function dateSetting(name: string, fallback: string): Date {
+  const value = process.env[name] || fallback;
+  const date = new Date(value);
+  const isDate =
+    /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?$/.test(value) &&
+    !isNaN(date.getTime()) &&
+    // Some engines read February 31 as March 3.
+    date.toISOString().startsWith(value.slice(0, 10));
+  if (!isDate) {
+    throw new Error(`${name} must be a date like 2025-07-29 or 2025-07-29T18:05:36Z, got "${value}"`);
+  }
+  return date;
 }
 
 async function triggerDedupeWorkflow(
@@ -132,7 +163,8 @@ Usage:
 Environment Variables:
   GITHUB_TOKEN - GitHub personal access token with repo and actions permissions (required)
   DRY_RUN - Set to "false" to actually trigger workflows (default: true for safety)
-  DAYS_BACK - Only process issues opened in the last this many days (default: 90)
+  OPENED_BEFORE - Only process issues opened before this date (default: ${AUTOMATIC_CHECK_SINCE}, when new issues began to be checked automatically)
+  DAYS_BACK - Only process issues opened in this many days before OPENED_BEFORE (default: 90)
   MAX_ISSUES - Trigger at most this many workflows; each one can be a paid Claude run (default: 50)
   BEFORE_ISSUE - Only process issues with numbers less than this value, to continue an earlier run
   GITHUB_REPOSITORY_OWNER, GITHUB_REPOSITORY_NAME - Repository to work on (default: anthropics, claude-code)`);
@@ -145,26 +177,31 @@ Environment Variables:
   const daysBack = positiveIntegerSetting("DAYS_BACK", 90);
   const maxIssues = positiveIntegerSetting("MAX_ISSUES", 50);
   const beforeIssue = positiveIntegerSetting("BEFORE_ISSUE", Infinity);
-  const cutoff = new Date(Date.now() - daysBack * 24 * 60 * 60 * 1000);
+  const end = dateSetting("OPENED_BEFORE", AUTOMATIC_CHECK_SINCE);
+  const start = new Date(end.getTime() - daysBack * 24 * 60 * 60 * 1000);
 
   console.log(`[DEBUG] Repository: ${owner}/${repo}`);
   console.log(`[DEBUG] Dry run mode: ${dryRun}`);
-  console.log(`[DEBUG] Looking at open issues from the last ${daysBack} days, at most ${maxIssues} without a duplicate comment`);
+  console.log(`[DEBUG] Looking at open issues from the ${daysBack} days before ${end.toISOString()}, at most ${maxIssues} without a duplicate comment`);
 
   let processedCount = 0;
   let candidateCount = 0;
   let triggeredCount = 0;
-  let lastCandidate = 0;
 
-  for await (const issue of openIssuesSince(owner, repo, cutoff, token)) {
+  // Nothing was started for this issue yet, so continuing has to include it.
+  const sayWhereToContinue = (issue: GitHubIssue) =>
+    console.log(
+      dryRun
+        ? `[INFO] Nothing was started. To start these, run again with the same settings and dry_run set to false`
+        : `[INFO] To continue, run again with before_issue set to ${issue.number + 1}`
+    );
+
+  for (const issue of await openIssuesBetween(owner, repo, start, end, token)) {
     if (issue.number >= beforeIssue) continue;
 
-    // Claude comments only on duplicates, so starting over would pay again for
-    // the issues that had none.
     if (candidateCount >= maxIssues) {
-      console.log(
-        `[INFO] Stopped at the limit of ${maxIssues}. To continue, run again with before_issue set to ${lastCandidate}`
-      );
+      console.log(`[INFO] Stopped at the limit of ${maxIssues}`);
+      sayWhereToContinue(issue);
       break;
     }
 
@@ -172,10 +209,20 @@ Environment Variables:
     console.log(`[DEBUG] Processing issue #${issue.number}: ${issue.title}`);
 
     console.log(`[DEBUG] Fetching comments for issue #${issue.number}...`);
-    const comments = await githubList<GitHubComment>(
-      `/repos/${owner}/${repo}/issues/${issue.number}/comments`,
-      token
-    );
+    let comments: GitHubComment[];
+    try {
+      comments = await githubList<GitHubComment>(
+        `/repos/${owner}/${repo}/issues/${issue.number}/comments`,
+        token
+      );
+    } catch (error) {
+      if (error instanceof GitHubError && (error.status === 404 || error.status === 410)) {
+        console.log(`[DEBUG] Issue #${issue.number} was deleted, skipping`);
+        continue;
+      }
+      sayWhereToContinue(issue);
+      throw error;
+    }
     console.log(
       `[DEBUG] Issue #${issue.number} has ${comments.length} comments`
     );
@@ -204,7 +251,6 @@ Environment Variables:
     if (candidateCount > 0) await new Promise(resolve => setTimeout(resolve, 1000));
 
     candidateCount++;
-    lastCandidate = issue.number;
     const issueUrl = `https://github.com/${owner}/${repo}/issues/${issue.number}`;
     
     try {
@@ -215,7 +261,7 @@ Environment Variables:
       
       if (!dryRun) {
         console.log(
-          `[SUCCESS] Successfully triggered dedupe workflow for issue #${issue.number}`
+          `[SUCCESS] Successfully triggered dedupe workflow for issue #${issue.number}. If this run is cut off here, continue with before_issue ${issue.number}`
         );
       }
       triggeredCount++;
@@ -224,6 +270,9 @@ Environment Variables:
         `[ERROR] Failed to trigger workflow for issue #${issue.number}: ${error}`
       );
       process.exitCode = 1;
+      // The next ones would most likely fail for the same reason.
+      sayWhereToContinue(issue);
+      break;
     }
   }
 

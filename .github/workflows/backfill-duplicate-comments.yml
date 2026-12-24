@@ -5,9 +5,14 @@ on:
   workflow_dispatch:
     inputs:
       days_back:
-        description: 'How many days back to look for old issues'
+        description: 'How many days before opened_before to look for old issues'
         required: false
         default: '90'
+        type: string
+      opened_before:
+        description: 'Only check issues opened before this date. New issues have been checked automatically since the default'
+        required: false
+        default: '2025-07-29T18:05:36Z'
         type: string
       max_issues:
         description: 'Most issues to check in this run (each one can be a paid Claude run)'
@@ -52,6 +57,7 @@ jobs:
           GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
           GITHUB_REPOSITORY_NAME: ${{ github.event.repository.name }}
           DAYS_BACK: ${{ inputs.days_back }}
+          OPENED_BEFORE: ${{ inputs.opened_before }}
           MAX_ISSUES: ${{ inputs.max_issues }}
           BEFORE_ISSUE: ${{ inputs.before_issue }}
           DRY_RUN: ${{ inputs.dry_run }}
