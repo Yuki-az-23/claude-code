@@ -44,14 +44,19 @@ async function githubRequest<T>(
   return response.json();
 }
 
-// Reads a list to its end, or to maxPages. The lists of a deleted issue read
-// as empty.
-async function githubList(endpoint: string, maxPages = Infinity): Promise<any[]> {
+// Reads a list to its end. The lists of a deleted issue read as empty.
+// With a limit, stops once it has that many items to keep, or at page 99, the
+// last page number the API serves for issues.
+async function githubList(
+  endpoint: string,
+  { keep = () => true, limit = Infinity }: { keep?: (item: any) => boolean; limit?: number } = {}
+): Promise<any[]> {
   const items: any[] = [];
-  for (let page = 1; page <= maxPages; page++) {
+  const lastPage = limit === Infinity ? Infinity : 99;
+  for (let page = 1; page <= lastPage && items.length < limit; page++) {
     const pageItems = await githubRequest<any>(`${endpoint}per_page=100&page=${page}`);
     if (!Array.isArray(pageItems)) break;
-    items.push(...pageItems);
+    items.push(...pageItems.filter(keep));
     if (pageItems.length < 100) break;
   }
   return items;
@@ -122,6 +127,12 @@ async function markStale(owner: string, repo: string) {
   return labeled;
 }
 
+const isNeverClosed = (issue: any) =>
+  issue.pull_request ||
+  issue.locked ||
+  issue.assignees?.length > 0 ||
+  (issue.reactions?.["+1"] ?? 0) >= STALE_UPVOTE_THRESHOLD;
+
 async function closeExpired(owner: string, repo: string) {
   let closed = 0;
 
@@ -131,20 +142,14 @@ async function closeExpired(owner: string, repo: string) {
     console.log(`\n=== ${label} (${days}d timeout) ===`);
 
     // Listed before any is closed: closing one moves the rest up a place, and
-    // the next page would skip as many as were closed.
+    // the next page would skip as many as were closed. Issues that are never
+    // closed stay at the front, so they don't count toward the limit.
     const issues = await githubList(
       `/repos/${owner}/${repo}/issues?state=open&labels=${label}&sort=updated&direction=asc&`,
-      10
+      { keep: (issue) => !isNeverClosed(issue), limit: 1000 }
     );
 
     for (const issue of issues) {
-      if (issue.pull_request) continue;
-      if (issue.locked) continue;
-      if (issue.assignees?.length > 0) continue;
-
-      const thumbsUp = issue.reactions?.["+1"] ?? 0;
-      if (thumbsUp >= STALE_UPVOTE_THRESHOLD) continue;
-
       const base = `/repos/${owner}/${repo}/issues/${issue.number}`;
 
       if (label === "stale" && isStaleExempt(issue)) {
@@ -184,10 +189,8 @@ async function closeExpired(owner: string, repo: string) {
       const current = await githubRequest<any>(base);
       const isStillDue =
         current.state === "open" &&
-        !current.locked &&
-        !(current.assignees?.length > 0) &&
+        !isNeverClosed(current) &&
         current.labels?.some((l: any) => l.name === label) &&
-        (current.reactions?.["+1"] ?? 0) < STALE_UPVOTE_THRESHOLD &&
         !(label === "stale" && isStaleExempt(current));
       if (!isStillDue) {
         console.log(`#${issue.number}: skipping (changed since it was listed)`);

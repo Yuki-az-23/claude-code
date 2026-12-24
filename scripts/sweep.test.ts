@@ -83,3 +83,13 @@ test("closing issues does not make the sweep skip others", () => {
   const issues = Array.from({ length: 150 }, (_, i) => issue(i + 1));
   assert.equal(run({ issues }).closed.length, 150);
 });
+
+test("assigned issues don't use up the limit on how many are looked at", () => {
+  // Kept small: the whole world is passed in one environment variable.
+  const assigned = Array.from({ length: 1000 }, (_, i) => ({
+    number: i + 10,
+    labels: [{ name: "needs-info" }],
+    assignees: [{}],
+  }));
+  assert.deepEqual(run({ issues: [...assigned, issue(1)] }), { status: 0, closed: [1] });
+});
