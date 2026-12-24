@@ -9,15 +9,18 @@ import { fileURLToPath } from "node:url";
 const SCRIPT = fileURLToPath(new URL("./backfill-duplicate-comments.ts", import.meta.url));
 const FAKE_GITHUB = new URL("./fixtures/fake-github.mjs", import.meta.url).href;
 
-const daysAgo = (days: number) => new Date(Date.now() - days * 86400000).toISOString();
-const issue = (number: number, days = 1) => ({ number, title: "Crash", state: "open", created_at: daysAgo(days) });
+// Anthropic's repository has checked every new issue by itself since then.
+const AUTOMATIC_SINCE = Date.parse("2025-07-29T18:05:36Z");
+const daysBefore = (days: number) => new Date(AUTOMATIC_SINCE - days * 86400000).toISOString();
+// Higher numbers are newer, as on GitHub.
+const issue = (number: number, days = 10 - number / 100) => ({ number, title: "Crash", state: "open", created_at: daysBefore(days) });
 
 const comment = (body: string, type: string) => ({ body, user: { id: 1, type } });
 const NOTICE = comment("Found 1 possible duplicate issue:", "Bot");
 const chatter = Array.from({ length: 100 }, () => comment("Same here", "User"));
 
 function run(
-  world: { issues?: object[]; comments?: object[]; failWrites?: boolean },
+  world: { issues?: object[]; comments?: object[]; failWrites?: boolean; gone?: string[]; failReads?: string; lastPageNumber?: number },
   { token = "fake", ...settings }: Record<string, string> = {}
 ) {
   const { status, stdout } = spawnSync(process.execPath, ["--import", FAKE_GITHUB, SCRIPT], {
@@ -55,7 +58,7 @@ test("exits non-zero without a token", () => {
 });
 
 test("looks at new issues, whatever their number", () => {
-  assertRun(run({ issues: [issue(90000)] }), 0, [90000]);
+  assertRun(run({ issues: [issue(90000, 1)] }), 0, [90000]);
 });
 
 test("skips issues older than DAYS_BACK", () => {
@@ -82,16 +85,50 @@ test("continues below BEFORE_ISSUE", () => {
   assertRun(run({ issues: [issue(9), issue(8), issue(7)] }, { BEFORE_ISSUE: "8" }), 0, [7]);
 });
 
-test("failed starts count toward MAX_ISSUES", () => {
-  const result = run({ issues: [issue(9), issue(8), issue(7)], failWrites: true }, { MAX_ISSUES: "1" });
+test("stops at a failed start and says how to continue with that issue", () => {
+  const result = run({ issues: [issue(9), issue(8), issue(7)], failWrites: true });
+  assertRun(result, 1, []);
   assert.equal(result.stdout.match(/Triggering/g)?.length, 1);
+  assert.match(result.stdout, /before_issue set to 10\b/);
+});
+
+test("says where to continue when the comments can't be read", () => {
+  const result = run({ issues: [issue(9)], failReads: "/9/comments" });
+  assertRun(result, 1, []);
+  assert.match(result.stdout, /before_issue set to 10\b/);
+});
+
+test("a deleted issue does not stop the others", () => {
+  assertRun(run({ issues: [issue(9), issue(8), issue(7)], gone: ["/8/comments"] }), 0, [9, 7]);
+});
+
+test("skips issues that were checked when they were opened", () => {
+  assertRun(run({ issues: [issue(9, -1), issue(8, 1)] }), 0, [8]);
+});
+
+test("OPENED_BEFORE moves the end of the period, and DAYS_BACK counts from it", () => {
+  const issues = [issue(9, 10), issue(8, 25), issue(7, 60)];
+  assertRun(run({ issues }, { OPENED_BEFORE: "2025-07-10", DAYS_BACK: "30" }), 0, [8]);
+});
+
+test("reaches issues past the last page number GitHub accepts", () => {
+  const issues = Array.from({ length: 250 }, (_, i) => issue(i + 1));
+  assertRun(run({ issues, lastPageNumber: 1 }, { MAX_ISSUES: "2" }), 0, [250, 249]);
+  assertRun(run({ issues, lastPageNumber: 1 }, { BEFORE_ISSUE: "3" }), 0, [2, 1]);
 });
 
 test("a dry run starts nothing", () => {
   assertRun(run({}, { DRY_RUN: "true" }), 0, []);
 });
 
-for (const settings of [{ DAYS_BACK: "abc" }, { DAYS_BACK: "0" }, { MAX_ISSUES: "5x" }, { MAX_ISSUES: "-1" }, { BEFORE_ISSUE: "#8" }]) {
+test("a dry run doesn't say to continue past issues it only listed", () => {
+  const result = run({ issues: [issue(9), issue(8), issue(7)] }, { DRY_RUN: "true", MAX_ISSUES: "2" });
+  assertRun(result, 0, []);
+  assert.doesNotMatch(result.stdout, /before_issue set to/);
+  assert.match(result.stdout, /same settings and dry_run set to false/);
+});
+
+for (const settings of [{ DAYS_BACK: "abc" }, { DAYS_BACK: "0" }, { MAX_ISSUES: "5x" }, { MAX_ISSUES: "-1" }, { BEFORE_ISSUE: "#8" }, { OPENED_BEFORE: "last week" }, { OPENED_BEFORE: "2025-02-31" }]) {
   test(`rejects ${JSON.stringify(settings)} and starts nothing`, () => {
     assertRun(run({}, settings), 1, []);
   });
