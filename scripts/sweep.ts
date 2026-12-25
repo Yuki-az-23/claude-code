@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { lifecycle, STALE_EXEMPT_LABELS, STALE_UPVOTE_THRESHOLD } from "./issue-lifecycle.ts";
-import { fetchWithRetry } from "./github-fetch.ts";
+import { checkFresh, fetchWithRetry, NoLongerDueError, postComment, waitCount } from "./github-fetch.ts";
 
 // --
 
@@ -21,25 +21,36 @@ const CLOSE_MESSAGE = (reason: string) =>
 
 // --
 
+const API = "https://api.github.com";
+
+function apiHeaders() {
+  const token = process.env.GITHUB_TOKEN;
+  if (!token) throw new Error("GITHUB_TOKEN required");
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github.v3+json",
+    "User-Agent": "sweep",
+  };
+}
+
 async function githubRequest<T>(
   endpoint: string,
   method = "GET",
-  body?: unknown
+  body?: unknown,
+  isStillDue?: () => Promise<boolean>
 ): Promise<T> {
-  const token = process.env.GITHUB_TOKEN;
-  if (!token) throw new Error("GITHUB_TOKEN required");
-
-  const response = await fetchWithRetry(`https://api.github.com${endpoint}`, {
+  const response = await fetchWithRetry(`${API}${endpoint}`, {
     method,
     headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/vnd.github.v3+json",
-      "User-Agent": "sweep",
+      ...apiHeaders(),
       ...(body && { "Content-Type": "application/json" }),
     },
     ...(body && { body: JSON.stringify(body) }),
-  });
+  }, { isStillDue });
+  return readAnswer(response);
+}
 
+async function readAnswer<T>(response: Response): Promise<T> {
   if (!response.ok) {
     // Not there, or deleted.
     if (response.status === 404 || response.status === 410) return {} as T;
@@ -49,6 +60,9 @@ async function githubRequest<T>(
 
   return response.json();
 }
+
+const comment = async (issuePath: string, body: string, isStillDue?: () => Promise<boolean>) =>
+  readAnswer(await postComment(`${API}${issuePath}`, body, apiHeaders(), isStillDue));
 
 // Reads a list to its end, or to lastPage. The lists of a deleted issue read as empty.
 async function githubList(endpoint: string, lastPage = Infinity): Promise<any[]> {
@@ -77,11 +91,10 @@ async function markStale(owner: string, repo: string) {
 
   console.log(`\n=== marking stale (${staleDays}d inactive) ===`);
 
-  // Exempt issues stay at the front of this list, so they don't count toward
-  // the page limit.
-  let exempt = 0;
-
-  for (let page = 1; page <= Math.min(10 + Math.ceil(exempt / 100), LAST_ISSUE_PAGE); page++) {
+  // Pull requests and issues that are never marked gather at the front of this
+  // list, by the thousands in a large repository, so it is read to the cutoff.
+  for (let page = 1; page <= LAST_ISSUE_PAGE; page++) {
+    const waitsBefore = waitCount();
     const issues = await githubRequest<any[]>(
       `/repos/${owner}/${repo}/issues?state=open&sort=updated&direction=asc&per_page=100&page=${page}`
     );
@@ -103,20 +116,29 @@ async function markStale(owner: string, repo: string) {
       const thumbsUp = issue.reactions?.["+1"] ?? 0;
       if (thumbsUp >= STALE_UPVOTE_THRESHOLD) continue;
 
-      if (isStaleExempt(issue)) {
-        exempt++;
-        continue;
-      }
+      if (isStaleExempt(issue)) continue;
 
       const base = `/repos/${owner}/${repo}/issues/${issue.number}`;
+      const isUnchanged = async () => (await githubRequest<any>(base)).updated_at === issue.updated_at;
+      if (waitCount() !== waitsBefore && !(await isUnchanged())) continue;
 
       if (DRY_RUN) {
         const age = Math.floor((Date.now() - updatedAt.getTime()) / 86400000);
         console.log(`#${issue.number}: would label stale (${age}d inactive) — ${issue.title}`);
       } else {
         // Labels added with GITHUB_TOKEN don't trigger issue-lifecycle-comment.yml.
-        await githubRequest(`${base}/comments`, "POST", { body: warning });
-        await githubRequest(`${base}/labels`, "POST", { labels: ["stale"] });
+        const since = new Date(Date.now()).toISOString();
+        const isUnanswered = async () => {
+          const comments = await githubList(`${base}/comments?since=${since}&`);
+          return !comments.some((c) => c.user?.type !== "Bot");
+        };
+        try {
+          await comment(base, warning, isUnchanged);
+          await githubRequest(`${base}/labels`, "POST", { labels: ["stale"] }, isUnanswered);
+        } catch (error) {
+          if (error instanceof NoLongerDueError) continue;
+          throw error;
+        }
         await new Promise((resolve) => setTimeout(resolve, 1000));
         console.log(`#${issue.number}: labeled stale — ${issue.title}`);
       }
@@ -172,48 +194,65 @@ async function closeExpired(owner: string, repo: string) {
         continue;
       }
 
-      const events = await githubList(`${base}/events?`);
+      const check = () => checkFresh(async () => {
+        const events = await githubList(`${base}/events?`);
 
-      const labeledAt = events
-        .filter((e) => e.event === "labeled" && e.label?.name === label)
-        .map((e) => new Date(e.created_at))
-        .pop();
+        const labeledAt = events
+          .filter((e) => e.event === "labeled" && e.label?.name === label)
+          .map((e) => new Date(e.created_at))
+          .pop();
 
-      if (!labeledAt || labeledAt > cutoff) continue;
+        // Reopening the issue starts the time again.
+        const reopenedAt = events.filter((e) => e.event === "reopened").map((e) => new Date(e.created_at)).pop();
+        if (!labeledAt || labeledAt > cutoff || (reopenedAt && reopenedAt > cutoff)) {
+          return { keep: `${label} label or reopening is too recent` };
+        }
 
-      // Skip if a non-bot user commented after the label was applied.
-      // The triage workflow should remove lifecycle labels on human
-      // activity, but check here too as a safety net.
-      const comments = await githubList(`${base}/comments?since=${labeledAt.toISOString()}&`);
-      const hasHumanComment = comments.some(
-        (c) => c.user && c.user.type !== "Bot"
-      );
-      if (hasHumanComment) {
-        checked--;
-        console.log(
-          `#${issue.number}: skipping (human activity after ${label} label)`
+        // Skip if a non-bot user commented after the label was applied.
+        // The triage workflow should remove lifecycle labels on human
+        // activity, but check here too as a safety net.
+        const comments = await githubList(`${base}/comments?since=${labeledAt.toISOString()}&`);
+        if (comments.some((c) => c.user && c.user.type !== "Bot")) {
+          return { keep: `human activity after ${label} label`, hasAnswer: true };
+        }
+
+        // The list was read before earlier issues were closed, so look again.
+        const current = await githubRequest<any>(base);
+        const isStillDue =
+          current.state === "open" &&
+          !isNeverClosed(current) &&
+          current.labels?.some((l: any) => l.name === label) &&
+          !(label === "stale" && isStaleExempt(current));
+        if (!isStillDue) return { keep: "changed since it was listed" };
+
+        // An earlier run may have been stopped between its comment and the closing.
+        const isExplained = comments.some(
+          (c) => c.body?.trim() === CLOSE_MESSAGE(reason) && !(reopenedAt && reopenedAt > new Date(c.created_at))
         );
-        continue;
-      }
+        return { labeledAt, isExplained };
+      });
 
-      // The list was read before earlier issues were closed, so look again.
-      const current = await githubRequest<any>(base);
-      const isStillDue =
-        current.state === "open" &&
-        !isNeverClosed(current) &&
-        current.labels?.some((l: any) => l.name === label) &&
-        !(label === "stale" && isStaleExempt(current));
-      if (!isStillDue) {
-        console.log(`#${issue.number}: skipping (changed since it was listed)`);
+      const found = await check();
+      if (found.keep) {
+        if (found.hasAnswer) checked--;
+        console.log(`#${issue.number}: skipping (${found.keep})`);
         continue;
       }
 
       if (DRY_RUN) {
-        const age = Math.floor((Date.now() - labeledAt.getTime()) / 86400000);
+        const age = Math.floor((Date.now() - found.labeledAt!.getTime()) / 86400000);
         console.log(`#${issue.number}: would close (${label}, ${age}d old) — ${issue.title}`);
       } else {
-        await githubRequest(`${base}/comments`, "POST", { body: CLOSE_MESSAGE(reason) });
-        await githubRequest(base, "PATCH", { state: "closed", state_reason: "not_planned" });
+        // Closed last: if this stops halfway, the issue is still open and the next run goes on.
+        const isStillDue = async () => !(await check()).keep;
+        try {
+          if (!found.isExplained) await comment(base, CLOSE_MESSAGE(reason), isStillDue);
+          await githubRequest(base, "PATCH", { state: "closed", state_reason: "not_planned" }, isStillDue);
+        } catch (error) {
+          if (!(error instanceof NoLongerDueError)) throw error;
+          console.log(`#${issue.number}: skipping (changed during a wait)`);
+          continue;
+        }
         await new Promise((resolve) => setTimeout(resolve, 1000));
         console.log(`#${issue.number}: closed (${label})`);
       }
