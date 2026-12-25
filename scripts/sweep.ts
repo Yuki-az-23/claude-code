@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
 import { lifecycle, STALE_EXEMPT_LABELS, STALE_UPVOTE_THRESHOLD } from "./issue-lifecycle.ts";
+import { fetchWithRetry } from "./github-fetch.ts";
 
 // --
 
@@ -9,6 +10,11 @@ const DRY_RUN = process.argv.includes("--dry-run");
 
 // Each issue marked stale gets a comment, and GitHub limits how fast those can be posted.
 const MAX_STALE_PER_RUN = 100;
+
+const MAX_CHECKED_PER_LABEL = 1000;
+
+// The API doesn't serve issues on page numbers above this.
+const LAST_ISSUE_PAGE = 99;
 
 const CLOSE_MESSAGE = (reason: string) =>
   `Closing for now — ${reason}. Please [open a new issue](${NEW_ISSUE}) if this is still relevant.`;
@@ -23,7 +29,7 @@ async function githubRequest<T>(
   const token = process.env.GITHUB_TOKEN;
   if (!token) throw new Error("GITHUB_TOKEN required");
 
-  const response = await fetch(`https://api.github.com${endpoint}`, {
+  const response = await fetchWithRetry(`https://api.github.com${endpoint}`, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -44,19 +50,13 @@ async function githubRequest<T>(
   return response.json();
 }
 
-// Reads a list to its end. The lists of a deleted issue read as empty.
-// With a limit, stops once it has that many items to keep, or at page 99, the
-// last page number the API serves for issues.
-async function githubList(
-  endpoint: string,
-  { keep = () => true, limit = Infinity }: { keep?: (item: any) => boolean; limit?: number } = {}
-): Promise<any[]> {
+// Reads a list to its end, or to lastPage. The lists of a deleted issue read as empty.
+async function githubList(endpoint: string, lastPage = Infinity): Promise<any[]> {
   const items: any[] = [];
-  const lastPage = limit === Infinity ? Infinity : 99;
-  for (let page = 1; page <= lastPage && items.length < limit; page++) {
+  for (let page = 1; page <= lastPage; page++) {
     const pageItems = await githubRequest<any>(`${endpoint}per_page=100&page=${page}`);
     if (!Array.isArray(pageItems)) break;
-    items.push(...pageItems.filter(keep));
+    items.push(...pageItems);
     if (pageItems.length < 100) break;
   }
   return items;
@@ -78,10 +78,10 @@ async function markStale(owner: string, repo: string) {
   console.log(`\n=== marking stale (${staleDays}d inactive) ===`);
 
   // Exempt issues stay at the front of this list, so they don't count toward
-  // the page limit. The API doesn't serve page numbers above 99.
+  // the page limit.
   let exempt = 0;
 
-  for (let page = 1; page <= Math.min(10 + Math.ceil(exempt / 100), 99); page++) {
+  for (let page = 1; page <= Math.min(10 + Math.ceil(exempt / 100), LAST_ISSUE_PAGE); page++) {
     const issues = await githubRequest<any[]>(
       `/repos/${owner}/${repo}/issues?state=open&sort=updated&direction=asc&per_page=100&page=${page}`
     );
@@ -142,14 +142,24 @@ async function closeExpired(owner: string, repo: string) {
     console.log(`\n=== ${label} (${days}d timeout) ===`);
 
     // Listed before any is closed: closing one moves the rest up a place, and
-    // the next page would skip as many as were closed. Issues that are never
-    // closed stay at the front, so they don't count toward the limit.
+    // the next page would skip as many as were closed.
     const issues = await githubList(
       `/repos/${owner}/${repo}/issues?state=open&labels=${label}&sort=updated&direction=asc&`,
-      { keep: (issue) => !isNeverClosed(issue), limit: 1000 }
+      LAST_ISSUE_PAGE
     );
 
+    // Issues that stay open whatever their age gather at the front of the list,
+    // so they don't count: neither these nor those a person commented on.
+    let checked = 0;
+
     for (const issue of issues) {
+      if (isNeverClosed(issue)) continue;
+      if (checked >= MAX_CHECKED_PER_LABEL) {
+        console.log(`Stopped after checking ${checked} issues; the next run goes on`);
+        break;
+      }
+      checked++;
+
       const base = `/repos/${owner}/${repo}/issues/${issue.number}`;
 
       if (label === "stale" && isStaleExempt(issue)) {
@@ -179,6 +189,7 @@ async function closeExpired(owner: string, repo: string) {
         (c) => c.user && c.user.type !== "Bot"
       );
       if (hasHumanComment) {
+        checked--;
         console.log(
           `#${issue.number}: skipping (human activity after ${label} label)`
         );
@@ -203,6 +214,7 @@ async function closeExpired(owner: string, repo: string) {
       } else {
         await githubRequest(`${base}/comments`, "POST", { body: CLOSE_MESSAGE(reason) });
         await githubRequest(base, "PATCH", { state: "closed", state_reason: "not_planned" });
+        await new Promise((resolve) => setTimeout(resolve, 1000));
         console.log(`#${issue.number}: closed (${label})`);
       }
       closed++;

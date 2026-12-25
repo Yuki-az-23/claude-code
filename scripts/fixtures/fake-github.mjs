@@ -3,6 +3,20 @@
 
 const world = JSON.parse(process.env.FAKE_GITHUB ?? "{}");
 
+// Copies of one issue, numbered from 1001, listed before the others. The whole
+// world is one environment variable, which can't hold a long list.
+if (world.copies) {
+  const { count, issue } = world.copies;
+  world.issues = [...Array.from({ length: count }, (_, i) => ({ ...issue, number: 1001 + i })), ...world.issues];
+}
+
+// Waits end at once, and are printed.
+const { setTimeout: realSetTimeout } = globalThis;
+globalThis.setTimeout = (callback, ms) => {
+  console.log(`WAIT ${ms}`);
+  return realSetTimeout(callback, 0);
+};
+
 const reply = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers });
 
 function pageOf(items, params) {
@@ -32,10 +46,24 @@ function issuesPage(items, url) {
 globalThis.fetch = async (url, { method = "GET", body } = {}) => {
   const { pathname: path, searchParams } = new URL(url);
 
+  // Answers to give first, to requests whose method and path end like this.
+  const early = world.early?.find((e) => e.times > 0 && `${method} ${path}`.endsWith(e.request));
+  if (early) {
+    early.times--;
+    return reply({ message: early.message ?? "" }, early.status, early.headers);
+  }
+
   if (method !== "GET") {
     if (world.failWrites) return reply({}, 500);
     const closing = method === "PATCH" && JSON.parse(body).state === "closed";
-    if (closing) world.issues = world.issues.filter((i) => !path.endsWith(`/issues/${i.number}`));
+    if (closing) {
+      const closed = world.issues.find((i) => path.endsWith(`/issues/${i.number}`));
+      if (closed) Object.assign(closed, JSON.parse(body));
+    }
+    const commentedOn = method === "POST" && path.match(/\/issues\/(\d+)\/comments$/)?.[1];
+    if (commentedOn && world.commentsByIssue) {
+      (world.commentsByIssue[commentedOn] ??= []).push({ ...JSON.parse(body), user: { type: "Bot" }, created_at: new Date() });
+    }
     console.log(`WRITE ${JSON.stringify({ method, path, body: JSON.parse(body) })}`);
     // Starting a workflow answers with no body, unlike the other writes.
     if (path.endsWith("/dispatches")) return new Response(null, { status: 204 });
@@ -52,7 +80,10 @@ globalThis.fetch = async (url, { method = "GET", body } = {}) => {
     const reactions = world.reactionsByComment?.[commentId] ?? world.reactions;
     return reply(pageOf(reactions, searchParams));
   }
-  if (path.endsWith("/comments")) return reply(pageOf(world.comments, searchParams));
+  if (path.endsWith("/comments")) {
+    const comments = world.commentsByIssue?.[path.split("/").at(-2)] ?? world.comments;
+    return reply(pageOf(comments, searchParams));
+  }
   if (path.endsWith("/issues")) {
     const label = searchParams.get("labels");
     const isAnyState = searchParams.get("state") === "all";

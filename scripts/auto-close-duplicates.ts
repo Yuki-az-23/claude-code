@@ -1,5 +1,7 @@
 #!/usr/bin/env bun
 
+import { fetchWithRetry } from "./github-fetch.ts";
+
 declare global {
   var process: {
     env: Record<string, string | undefined>;
@@ -13,6 +15,9 @@ interface GitHubIssue {
   user: { id: number };
   created_at: string;
   pull_request?: object;
+  comments?: number;
+  state?: string;
+  state_reason?: string | null;
 }
 
 interface GitHubComment {
@@ -26,8 +31,21 @@ interface GitHubReaction {
   content: string;
 }
 
-async function githubRequest<T>(endpoint: string, token: string, method: string = 'GET', body?: any): Promise<T> {
-  const response = await fetch(`https://api.github.com${endpoint}`, {
+const API = "https://api.github.com";
+
+// Each close posts a comment, and GitHub limits how fast those can be posted.
+const MAX_CLOSED_PER_RUN = 100;
+
+class GitHubError extends Error {
+  status: number;
+  constructor(response: Response) {
+    super(`GitHub API request failed: ${response.status} ${response.statusText}`);
+    this.status = response.status;
+  }
+}
+
+async function githubFetch(endpoint: string, token: string, method: string = 'GET', body?: any): Promise<Response> {
+  const response = await fetchWithRetry(`${API}${endpoint}`, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -38,13 +56,12 @@ async function githubRequest<T>(endpoint: string, token: string, method: string 
     ...(body && { body: JSON.stringify(body) }),
   });
 
-  if (!response.ok) {
-    throw new Error(
-      `GitHub API request failed: ${response.status} ${response.statusText}`
-    );
-  }
+  if (!response.ok) throw new GitHubError(response);
+  return response;
+}
 
-  return response.json();
+async function githubRequest<T>(endpoint: string, token: string, method: string = 'GET', body?: any): Promise<T> {
+  return (await githubFetch(endpoint, token, method, body)).json();
 }
 
 // Reads every page of a list endpoint; GitHub returns only 30 items by default.
@@ -77,6 +94,33 @@ function extractDuplicateIssueNumber(commentBody: string): number | null {
   return null;
 }
 
+// Whether closing the issue as a duplicate of target would leave no open original:
+// follows issues that were closed as duplicates themselves, which can lead back here.
+async function hasNoOriginal(owner: string, repo: string, issueNumber: number, target: number, token: string): Promise<boolean> {
+  const seen = new Set([issueNumber]);
+  while (!seen.has(target)) {
+    seen.add(target);
+
+    let issue: GitHubIssue;
+    try {
+      issue = await githubRequest(`/repos/${owner}/${repo}/issues/${target}`, token);
+    } catch (error) {
+      if (error instanceof GitHubError && (error.status === 404 || error.status === 410)) return true;
+      throw error;
+    }
+    if (issue.state !== "closed" || issue.state_reason !== "duplicate") return false;
+
+    const comments = await githubList<GitHubComment>(`/repos/${owner}/${repo}/issues/${target}/comments`, token);
+    const next = comments
+      .filter((comment) => comment.user?.type === "Bot")
+      .map((comment) => comment.body.match(/closed as a duplicate of #(\d+)/)?.[1])
+      .findLast(Boolean);
+    // Closed by a person, who may have meant this issue.
+    if (!next) return true;
+    target = Number(next);
+  }
+  return true;
+}
 
 async function closeIssueAsDuplicate(
   owner: string,
@@ -138,32 +182,23 @@ async function autoCloseDuplicates(): Promise<void> {
   );
 
   console.log("[DEBUG] Fetching open issues created more than 3 days ago...");
-  const allIssues: GitHubIssue[] = [];
-  let page = 1;
-  const perPage = 100;
-  
-  while (true) {
-    const pageIssues: GitHubIssue[] = await githubRequest(
-      `/repos/${owner}/${repo}/issues?state=open&per_page=${perPage}&page=${page}`,
-      token
+  const issues: GitHubIssue[] = [];
+  let endpoint: string | undefined = `/repos/${owner}/${repo}/issues?state=open&per_page=100`;
+  while (endpoint) {
+    const response = await githubFetch(endpoint, token);
+    const pageIssues: GitHubIssue[] = await response.json();
+    // The endpoint also lists pull requests. An issue without comments has no notice.
+    issues.push(
+      ...pageIssues.filter(
+        (issue) => !issue.pull_request && issue.comments !== 0 && new Date(issue.created_at) <= threeDaysAgo
+      )
     );
-    
-    if (pageIssues.length === 0) break;
-    
-    // Filter for issues created more than 3 days ago; the endpoint also lists pull requests
-    const oldEnoughIssues = pageIssues.filter(issue => 
-      !issue.pull_request && new Date(issue.created_at) <= threeDaysAgo
-    );
-    
-    allIssues.push(...oldEnoughIssues);
-    page++;
-    
-    // Safety limit to avoid infinite loops
-    if (page > 20) break;
+    // GitHub refuses page numbers above 99, but its own link to the next page goes on.
+    const next: string | undefined = response.headers.get("link")?.match(/<([^>]+)>; rel="next"/)?.[1];
+    endpoint = next?.startsWith(`${API}/`) ? next.slice(API.length) : undefined;
   }
-  
-  const issues = allIssues;
-  console.log(`[DEBUG] Found ${issues.length} open issues`);
+
+  console.log(`[DEBUG] Found ${issues.length} open issues with comments`);
 
   let processedCount = 0;
   let candidateCount = 0;
@@ -279,6 +314,18 @@ async function autoCloseDuplicates(): Promise<void> {
       continue;
     }
 
+    if (await hasNoOriginal(owner, repo, issue.number, duplicateIssueNumber, token)) {
+      console.log(
+        `[INFO] Issue #${issue.number} - #${duplicateIssueNumber} is gone or was closed as a duplicate itself, with no other original, skipping`
+      );
+      continue;
+    }
+
+    if (candidateCount >= MAX_CLOSED_PER_RUN) {
+      console.log(`[INFO] Stopped at the limit of ${MAX_CLOSED_PER_RUN}; the next run goes on`);
+      break;
+    }
+
     candidateCount++;
     const issueUrl = `https://github.com/${owner}/${repo}/issues/${issue.number}`;
     
@@ -290,6 +337,7 @@ async function autoCloseDuplicates(): Promise<void> {
       console.log(
         `[SUCCESS] Successfully closed issue #${issue.number} as duplicate of #${duplicateIssueNumber}`
       );
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     } catch (error) {
       console.error(
         `[ERROR] Failed to close issue #${issue.number} as duplicate: ${error}`
