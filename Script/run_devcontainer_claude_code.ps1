@@ -40,6 +40,21 @@ function Assert-LastExitCode([string]$Command) {
     }
 }
 
+# devcontainer 0.86.0 and later label the container with a lowercase drive letter, older
+# versions with the folder as it is. The filter only finds an exact match, so try both.
+# It writes a network share itself with a backslash at the end, and other folders without.
+function Get-LabelFolder([string]$Folder) {
+    if ($Folder -match '^\\\\[^\\]+\\[^\\]+\\?$') {
+        $Folder = $Folder.TrimEnd([char[]]'\/') + '\'
+    } elseif ($Folder -notmatch '^([A-Za-z]:)?[\\/]$') {
+        $Folder = $Folder.TrimEnd([char[]]'\/')
+    }
+    if ($Folder -cmatch '^[A-Z]:') {
+        $Folder.Substring(0, 1).ToLowerInvariant() + $Folder.Substring(1)
+    }
+    $Folder
+}
+
 # Notify script start
 Write-Host "--- DevContainer Startup & Connection Script ---"
 Write-Host "Using backend: $($Backend)"
@@ -152,17 +167,10 @@ foreach ($line in $upOutput -match '^\s*\{') {
     }
 }
 
-# Without that line, look for a container labelled with this folder. Network shares and
-# drives that only PowerShell knows have another name outside PowerShell.
-$currentFolder = (Get-Location).Path
-if ($currentFolder -notmatch '^[A-Za-z]:') { $currentFolder = (Get-Location).ProviderPath }
-
-# devcontainer 0.86.0 and later label the container with a lowercase drive letter, older
-# versions with the folder as it is. The filter only finds an exact match, so try both.
-$labelFolders = @($currentFolder)
-if ($currentFolder -cmatch '^[A-Z]:') {
-    $labelFolders = @(($currentFolder.Substring(0, 1).ToLowerInvariant() + $currentFolder.Substring(1)), $currentFolder)
-}
+# Without that line, look for a container labelled with this folder, by the name that
+# other programs know it by: some drives exist only in PowerShell.
+$currentFolder = (Get-Location).ProviderPath
+$labelFolders = @(Get-LabelFolder $currentFolder)
 
 try {
     foreach ($labelFolder in $labelFolders) {
