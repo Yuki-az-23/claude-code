@@ -17,9 +17,10 @@ export class NoLongerDueError extends Error {}
 interface RetryOptions {
   // Asked after waiting for a rate limit, as what led to the request may have changed.
   isStillDue?: () => Promise<boolean>;
-  // Asked after an error that may hide a success. Without it, a POST that failed
-  // that way is not sent again, since it could be carried out twice.
-  isDone?: () => Promise<boolean>;
+  // Asked after an error that may hide a success: the answer to use instead of sending
+  // the request again. Without it, a POST that failed that way is not sent again,
+  // since it could be carried out twice.
+  findAnswer?: () => Promise<Response | undefined>;
 }
 
 let waits = 0;
@@ -50,8 +51,11 @@ async function wait(seconds: number, why: string) {
 
 // fetch, but waits and tries again at a rate limit, a passing server error or a
 // dropped connection.
-export async function fetchWithRetry(url: string, options: RequestInit = {}, { isStillDue, isDone }: RetryOptions = {}): Promise<Response> {
-  const canRepeat = options.method !== "POST" || isDone !== undefined;
+export async function fetchWithRetry(url: string, options: RequestInit = {}, { isStillDue, findAnswer }: RetryOptions = {}): Promise<Response> {
+  const canRepeat = options.method !== "POST" || findAnswer !== undefined;
+  const checkStillDue = async () => {
+    if (isStillDue && !(await isStillDue())) throw new NoLongerDueError(`Changed while waiting: ${url}`);
+  };
 
   for (let attempt = 1; ; attempt++) {
     let response: Response | undefined;
@@ -70,7 +74,7 @@ export async function fetchWithRetry(url: string, options: RequestInit = {}, { i
         if (!(seconds <= MAX_WAIT_SECONDS)) return response;
         await wait(seconds, `GitHub answered ${response.status}`);
         waits++;
-        if (isStillDue && !(await isStillDue())) throw new NoLongerDueError(`Changed while waiting: ${url}`);
+        await checkStillDue();
         continue;
       }
       if (response.status < 500 || !canRepeat) return response;
@@ -79,7 +83,10 @@ export async function fetchWithRetry(url: string, options: RequestInit = {}, { i
     }
 
     await wait(2 ** attempt, response ? `GitHub answered ${response.status}` : `No answer (${failure})`);
-    if (isDone && (await isDone())) return new Response("{}");
+    const waitsBefore = waits;
+    const answer = await findAnswer?.();
+    if (answer) return answer;
+    if (waits !== waitsBefore) await checkStillDue();
   }
 }
 
@@ -93,17 +100,19 @@ export async function postComment(
   // Some minutes earlier, in case this computer's clock is ahead of GitHub's.
   const since = new Date(Date.now() - 5 * 60_000).toISOString();
 
-  const isDone = async () => {
+  const findAnswer = async () => {
     const response = await fetchWithRetry(`${issueUrl}/comments?per_page=100&since=${since}`, { headers });
-    if (!response.ok) throw new Error(`GitHub API ${response.status}: can't tell whether the comment was posted`);
+    // The issue is gone, or there is no telling whether the comment was posted.
+    if (!response.ok) return response;
     const comments: { body: string }[] = await response.json();
-    return comments.some((comment) => comment.body.trim() === body.trim());
+    const posted = comments.find((comment) => comment.body.trim() === body.trim());
+    return posted && new Response(JSON.stringify(posted));
   };
 
   return fetchWithRetry(
     `${issueUrl}/comments`,
     { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ body }) },
-    { isStillDue, isDone }
+    { isStillDue, findAnswer }
   );
 }
 

@@ -3,6 +3,9 @@
 
 const world = JSON.parse(process.env.FAKE_GITHUB ?? "{}");
 
+// Linux refuses to start a program with a longer variable, macOS does not.
+if ((process.env.FAKE_GITHUB ?? "").length > 120_000) throw new Error("FAKE_GITHUB is too long, use copies");
+
 // Copies of one issue, numbered from 1001, listed before the others. The whole
 // world is one environment variable, which can't hold a long list.
 if (world.copies) {

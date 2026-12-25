@@ -71,7 +71,7 @@ async function githubFetch(
   token: string,
   method: string = 'GET',
   body?: any,
-  isStillDue?: () => Promise<boolean>
+  retry?: Parameters<typeof fetchWithRetry>[2]
 ): Promise<Response> {
   const response = await fetchWithRetry(`${API}${endpoint}`, {
     method,
@@ -80,7 +80,7 @@ async function githubFetch(
       ...(body && { "Content-Type": "application/json" }),
     },
     ...(body && { body: JSON.stringify(body) }),
-  }, { isStillDue });
+  }, retry);
 
   if (!response.ok) throw new GitHubError(response);
   return response;
@@ -126,6 +126,9 @@ const isNotice = (comment: GitHubComment) =>
   comment.body.includes("Found") &&
   comment.body.includes("possible duplicate") &&
   comment.user?.type === "Bot";
+
+const isClosingComment = (comment: GitHubComment) =>
+  comment.user?.type === "Bot" && comment.body.startsWith("This issue has been automatically closed as a duplicate of #");
 
 // The issue that a closed duplicate was closed in favour of, if its comments tell.
 function findNamedOriginal(owner: string, repo: string, issue: GitHubIssue, comments: GitHubComment[]): number | null {
@@ -182,7 +185,8 @@ async function whyNoOriginal(owner: string, repo: string, issueNumber: number, t
 }
 
 // The issue that this one should be closed as a duplicate of, or null to keep it open.
-async function findOriginal(owner: string, repo: string, issueNumber: number, threeDaysAgo: Date, token: string): Promise<number | null> {
+// It is already explained if an earlier run was stopped between its comment and the closing.
+async function findOriginal(owner: string, repo: string, issueNumber: number, threeDaysAgo: Date, token: string): Promise<{ original: number; isExplained: boolean } | null> {
   const keep = (why: string) => {
     console.log(`[DEBUG] Issue #${issueNumber} - ${why}, skipping`);
     return null;
@@ -199,7 +203,7 @@ async function findOriginal(owner: string, repo: string, issueNumber: number, th
   // An issue can get more than one notice; an objection to any of them counts.
   const firstDupeDate = new Date(dupeComments[0].created_at);
   const isAfterNotice = ({ created_at }: { created_at: string }) => new Date(created_at) > firstDupeDate;
-  if (comments.some((comment) => !dupeComments.includes(comment) && isAfterNotice(comment))) {
+  if (comments.some((comment) => !dupeComments.includes(comment) && !isClosingComment(comment) && isAfterNotice(comment))) {
     return keep("has activity after duplicate comment");
   }
 
@@ -226,35 +230,40 @@ async function findOriginal(owner: string, repo: string, issueNumber: number, th
   const current = await githubRequest<GitHubIssue>(path, token);
   if (current.state !== "open") return keep("was closed since it was listed");
 
-  return duplicateIssueNumber;
+  const isExplained = comments.some((comment) => isClosingComment(comment) && isAfterNotice(comment));
+  return { original: duplicateIssueNumber, isExplained };
 }
 
 async function closeIssueAsDuplicate(
   owner: string,
   repo: string,
   issueNumber: number,
-  duplicateOfNumber: number,
+  { original, isExplained }: { original: number; isExplained: boolean },
   token: string,
   isStillDue: () => Promise<boolean>
 ): Promise<void> {
   const path = `/repos/${owner}/${repo}/issues/${issueNumber}`;
 
-  // Closed first: the rest can follow a wait, the closing only after a new check.
-  await githubFetch(path, token, 'PATCH', { state: 'closed', state_reason: 'duplicate' }, isStillDue);
-
-  const response = await postComment(
-    `${API}${path}`,
-    `This issue has been automatically closed as a duplicate of #${duplicateOfNumber}.
+  // Closed last: if this stops halfway, the issue is still open and a later run goes on.
+  if (!isExplained) {
+    const response = await postComment(
+      `${API}${path}`,
+      `This issue has been automatically closed as a duplicate of #${original}.
 
 If this is incorrect, please re-open this issue or create a new one.
 
 🤖 Generated with [Claude Code](https://claude.ai/code)`,
-    apiHeaders(token)
-  );
-  if (!response.ok) throw new GitHubError(response);
+      apiHeaders(token),
+      isStillDue
+    );
+    if (!response.ok) throw new GitHubError(response);
+  }
 
-  // Labels sent when closing would replace the issue's other labels.
-  await githubFetch(`${path}/labels`, token, 'POST', { labels: ['duplicate'] });
+  // Labels sent when closing would replace the issue's other labels. Adding one twice does no harm.
+  const findAnswer = async () => undefined;
+  await githubFetch(`${path}/labels`, token, 'POST', { labels: ['duplicate'] }, { isStillDue, findAnswer });
+
+  await githubFetch(path, token, 'PATCH', { state: 'closed', state_reason: 'duplicate' }, { isStillDue });
 }
 
 async function autoCloseDuplicates(): Promise<void> {
@@ -320,12 +329,13 @@ async function autoCloseDuplicates(): Promise<void> {
 
     try {
       const check = () => checkFresh(() => findOriginal(owner, repo, issue.number, threeDaysAgo, token));
-      const original = await check();
-      if (original !== null) {
+      const found = await check();
+      if (found) {
+        const { original } = found;
         console.log(
           `[INFO] Auto-closing issue #${issue.number} as duplicate of #${original}: https://github.com/${owner}/${repo}/issues/${issue.number}`
         );
-        await closeIssueAsDuplicate(owner, repo, issue.number, original, token, async () => (await check()) === original);
+        await closeIssueAsDuplicate(owner, repo, issue.number, found, token, async () => (await check())?.original === original);
         console.log(`[SUCCESS] Successfully closed issue #${issue.number} as duplicate of #${original}`);
         closedCount++;
         await new Promise((resolve) => setTimeout(resolve, 1000));

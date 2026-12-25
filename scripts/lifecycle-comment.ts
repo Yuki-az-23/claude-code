@@ -3,7 +3,7 @@
 // Posts a comment when a lifecycle label is applied to an issue,
 // giving the author a heads-up and a chance to respond before auto-close.
 
-import { postComment } from "./github-fetch.ts";
+import { fetchWithRetry, NoLongerDueError, postComment } from "./github-fetch.ts";
 import { lifecycle } from "./issue-lifecycle.ts";
 
 const DRY_RUN = process.argv.includes("--dry-run");
@@ -32,10 +32,24 @@ if (DRY_RUN) {
   process.exit(0);
 }
 
-const response = await postComment(`https://api.github.com/repos/${repo}/issues/${issueNumber}`, body, {
+const issueUrl = `https://api.github.com/repos/${repo}/issues/${issueNumber}`;
+const headers = {
   Authorization: `Bearer ${token}`,
   Accept: "application/vnd.github.v3+json",
   "User-Agent": "lifecycle-comment",
+};
+
+async function isStillLabeled() {
+  const response = await fetchWithRetry(issueUrl, { headers });
+  if (!response.ok) throw new Error(`GitHub API ${response.status}: ${await response.text()}`);
+  const issue = await response.json();
+  return issue.state === "open" && issue.labels.some((l: any) => l.name === label);
+}
+
+const response = await postComment(issueUrl, body, headers, isStillLabeled).catch((error) => {
+  if (!(error instanceof NoLongerDueError)) throw error;
+  console.log(`#${issueNumber} was closed or lost the label "${label}" during a wait, skipping`);
+  process.exit(0);
 });
 
 if (!response.ok) {

@@ -22,8 +22,8 @@ const issue = (number: number) => ({
 const LABELED = { event: "labeled", label: { name: "needs-info" }, created_at: daysAgo(20) };
 const mentions = Array.from({ length: 100 }, () => ({ event: "mentioned", created_at: daysAgo(30) }));
 
-function run(world: { issues?: object[]; events?: object[]; comments?: object[]; gone?: string[]; changed?: object[]; copies?: object; commentsByIssue?: object; early?: object[]; afterWait?: object; eventsByIssue?: object }) {
-  const { status, stdout } = spawnSync(process.execPath, ["--import", FAKE_GITHUB, SCRIPT], {
+function run(world: { issues?: object[]; events?: object[]; comments?: object[]; gone?: string[]; changed?: object[]; copies?: object; commentsByIssue?: object; early?: object[]; afterWait?: object; eventsByIssue?: object }, ...args: string[]) {
+  const { status, stdout } = spawnSync(process.execPath, ["--import", FAKE_GITHUB, SCRIPT, ...args], {
     encoding: "utf8",
     maxBuffer: 1e8,
     env: {
@@ -43,8 +43,12 @@ function run(world: { issues?: object[]; events?: object[]; comments?: object[];
 const runs: { writes: any[]; stale: number[] }[] = [];
 const last = () => runs.at(-1)!;
 
-test("closes an issue whose label has expired", () => {
+test("closes an issue whose label has expired, and says why", () => {
   assert.deepEqual(run({}), { status: 0, closed: [1] });
+  const [comment, close] = last().writes;
+  assert.match(comment.body.body, /^Closing for now — we still need a bit more information/);
+  // auto-close-duplicates.ts tells these from issues that people closed.
+  assert.deepEqual(close.body, { state: "closed", state_reason: "not_planned" });
 });
 
 test("keeps an issue a person commented on", () => {
@@ -141,14 +145,15 @@ test("an expired stale issue with an exempt label loses the stale label instead"
 const RESET = { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3000) };
 const limit = (request: string) => ({ request, times: 1, status: 403, headers: RESET });
 
-for (const request of ["GET /repos/o/r/issues/1", "GET /repos/o/r/issues/1/comments", "PATCH /repos/o/r/issues/1"]) {
+for (const request of ["GET /repos/o/r/issues/1", "GET /repos/o/r/issues/1/comments", "POST /repos/o/r/issues/1/comments", "PATCH /repos/o/r/issues/1"]) {
   for (const [what, afterWait] of Object.entries({
     "a person's answer": { comments: [{ user: { type: "User" }, created_at: daysAgo(0) }] },
     "losing the label": { changed: [{ ...issue(1), labels: [] }] },
+    "getting the label anew": { events: [LABELED, { ...LABELED, created_at: daysAgo(0) }] },
   })) {
     test(`${what} during a wait at ${request} keeps the issue open`, () => {
       assert.deepEqual(run({ early: [limit(request)], afterWait }), { status: 0, closed: [] });
-      assert.deepEqual(last().writes, []);
+      if (!request.startsWith("PATCH")) assert.deepEqual(last().writes, []);
     });
   }
 }
@@ -210,4 +215,50 @@ test("a stale issue that got an exempt label after it was listed stays open", ()
   const stale = { ...issue(1), labels: [{ name: "stale" }] };
   const changed = [{ ...stale, labels: [{ name: "stale" }, { name: "data-loss" }] }];
   assert.deepEqual(run({ issues: [stale], changed, events: [{ ...LABELED, label: { name: "stale" } }] }).closed, []);
+});
+
+test("an issue is not closed without an explanation when the comment keeps failing", () => {
+  const early = [{ request: "POST /repos/o/r/issues/1/comments", times: 50, status: 500 }];
+  assert.deepEqual(run({ early, commentsByIssue: { 1: [] } }), { status: 1, closed: [] });
+  assert.deepEqual(last().writes, []);
+});
+
+for (const [when, closedBefore, comments] of [["was interrupted", false, 0], ["was followed by a reopening", true, 1]] as const) {
+  test(`comments ${comments ? "again" : "only once"} when an earlier closing ${when}`, () => {
+    run({});
+    const earlier = { ...last().writes[0].body, user: { type: "Bot" }, created_at: daysAgo(closedBefore ? 30 : 1) };
+    assert.deepEqual(run({ comments: [earlier] }).closed, [1]);
+    assert.equal(last().writes.filter((w) => w.path.endsWith("/comments")).length, comments);
+  });
+}
+
+test("an answer to the stale warning during a wait prevents the label", () => {
+  const answer = { user: { type: "User" }, created_at: new Date(Date.now() + 60_000).toISOString() };
+  run({ issues: [inactive(1)], early: [limit("POST /repos/o/r/issues/1/labels")], afterWait: { comments: [answer] } });
+  assert.deepEqual(last().stale, []);
+});
+
+test("activity during a wait while a lost warning is looked for prevents the warning", () => {
+  const early = [{ request: "POST /repos/o/r/issues/1/comments", times: 1, status: 502 }, limit("GET /repos/o/r/issues/1/comments")];
+  run({ issues: [inactive(1)], early, afterWait: { changed: [inactive(1, { updated_at: daysAgo(0) })] } });
+  assert.deepEqual(last().writes, []);
+});
+
+test("an issue deleted while its warning is sent again does not stop the sweep", () => {
+  const early = [{ request: "POST /repos/o/r/issues/1/comments", times: 1, status: 502 }];
+  assert.equal(run({ issues: [inactive(1), inactive(2, { updated_at: daysAgo(19) })], early, gone: ["/1/comments"] }).status, 0);
+  assert.ok(last().stale.includes(2));
+});
+
+test("--dry-run writes nothing", () => {
+  const exempt = { ...issue(3), labels: [{ name: "stale" }, { name: "data-loss" }] };
+  run({ issues: [issue(1), inactive(2), exempt] }, "--dry-run");
+  assert.deepEqual(last().writes, []);
+});
+
+test("explains a closing again after a reopening that kept the label", () => {
+  run({});
+  const earlier = { ...last().writes[0].body, user: { type: "Bot" }, created_at: daysAgo(3) };
+  run({ comments: [earlier], events: [LABELED, { event: "reopened", created_at: daysAgo(2) }] });
+  assert.equal(last().writes.length, 2);
 });

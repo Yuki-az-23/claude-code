@@ -326,15 +326,15 @@ const limit = (request: string, seconds = 3000) => ({
   headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + seconds) },
 });
 
-for (const request of ["GET /repos/o/r/issues/5", "GET /repos/o/r/issues/1/events", "PATCH /repos/o/r/issues/1"]) {
+for (const request of ["GET /repos/o/r/issues/5", "GET /repos/o/r/issues/1/events", "POST /repos/o/r/issues/1/comments", "PATCH /repos/o/r/issues/1"]) {
   for (const [what, afterWait] of Object.entries({
     "an objection": { comments: [NOTICE, comment(901, "Not a duplicate", AUTHOR, 0)] },
     "a thumbs-down": { reactions: [{ user: AUTHOR, content: "-1" }] },
     "the issue being closed": { changed: [{ ...issue(), state: "closed" }, { number: 5, state: "open" }] },
   })) {
     test(`${what} during a wait at ${request} counts`, async () => {
-      const { code, writes } = await run({ early: [limit(request)], afterWait });
-      assert.deepEqual({ code, writes }, { code: 0, writes: [] });
+      const { code, closed } = await run({ early: [limit(request)], afterWait });
+      assert.deepEqual({ code, closed }, { code: 0, closed: [] });
     });
   }
 }
@@ -375,10 +375,7 @@ test("stops before the job is cancelled when the next reset is too late", async 
 });
 
 test("in a large repository each day starts with other issues", async () => {
-  const issues = Array.from({ length: 2500 }, (_, i) => ({ number: i + 1, comments: 1, created_at: daysAgo(40), user: AUTHOR, title: "" }));
-  const early = [{ request: "/comments", times: 1, status: 401 }];
-  const env = { MAX_MINUTES: "80" };
-  const { output } = await run({ issues, comments: [], early }, "fake", env);
+  const { output } = await run({ copies: { count: 2500, issue: open(1) }, issues: [], comments: [] });
   const order = [...output.matchAll(/Processing issue #(\d+)/g)].map((m) => Number(m[1]));
   assert.equal(order.length, 2500);
   const today = Math.floor(Date.now() / 86400000) % 3;
@@ -406,4 +403,36 @@ test("does not wait for longer than a rate limit can take", async () => {
   const { code, output } = await run({ early: [{ request: FIRST_LIST, times: 1, status: 403, headers: { "retry-after": "100000" } }] });
   assert.equal(code, 1);
   assert.doesNotMatch(output, /WAIT/);
+});
+
+test("notices a reopening past the first page of events", async () => {
+  const mentions = Array.from({ length: 100 }, () => ({ event: "mentioned", created_at: daysAgo(6) }));
+  assert.equal((await run({ events: [...mentions, { event: "reopened", created_at: daysAgo(5) }] })).isClosed, false);
+});
+
+for (const step of ["POST /repos/o/r/issues/1/comments", "POST /repos/o/r/issues/1/labels", "PATCH /repos/o/r/issues/1"]) {
+  test(`an issue is not closed without an explanation when ${step} keeps failing`, async () => {
+    for (const status of [500, 403]) {
+      const { code, closed } = await run({ early: [{ request: step, times: 50, status }], commentsByIssue: { 1: [NOTICE] } });
+      assert.deepEqual({ code, closed }, { code: 1, closed: [] });
+    }
+  });
+}
+
+test("finishes a closing that was interrupted after its comment, without a second comment", async () => {
+  const { writes, closed } = await run({ comments: [NOTICE, closedAs(5)] });
+  assert.deepEqual(closed, [1]);
+  assert.equal(writes.filter((w) => w.path.endsWith("/comments")).length, 0);
+});
+
+test("does not close again an issue that was closed with a comment and reopened", async () => {
+  const events = [{ event: "closed", created_at: daysAgo(5) }, { event: "reopened", created_at: daysAgo(4) }];
+  assert.deepEqual((await run({ comments: [NOTICE, closedAs(5)], events })).writes, []);
+});
+
+test("a closing whose answer is lost is still explained and labelled", async () => {
+  const early = [{ request: "PATCH /repos/o/r/issues/1", times: 1, status: 502, isDone: true }, limit("PATCH /repos/o/r/issues/1", 600)];
+  const { code, writes } = await run({ early, changed: [{ number: 5, state: "open" }] });
+  assert.equal(code, 0);
+  assert.deepEqual(writes.map((w) => w.path.split("/").at(-1)), ["comments", "labels", "1"]);
 });
