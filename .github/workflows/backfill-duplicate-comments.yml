@@ -10,9 +10,8 @@ on:
         default: '90'
         type: string
       opened_before:
-        description: 'Only check issues opened before this date. New issues have been checked automatically since the default'
-        required: false
-        default: '2025-07-29T18:05:36Z'
+        description: 'Only check issues opened before this date, like 2025-07-29. Pick when issues here began to be checked: checking one again pays again'
+        required: true
         type: string
       max_issues:
         description: 'Most issues to check in this run (each one can be a paid Claude run)'
