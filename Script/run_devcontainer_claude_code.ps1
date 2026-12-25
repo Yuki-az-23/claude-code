@@ -128,7 +128,9 @@ try {
     if ($Backend -eq 'podman') {
         $arguments += '--docker-path', 'podman'
     }
-    & devcontainer @arguments
+    # The result comes on standard output; progress goes to standard error and stays visible.
+    $upOutput = @(& devcontainer @arguments)
+    if ($LASTEXITCODE -ne 0) { $upOutput | Write-Host }
     Assert-LastExitCode 'devcontainer up'
     Write-Host "DevContainer startup process completed."
 } catch {
@@ -138,7 +140,22 @@ try {
 
 # --- Step 4: Get DevContainer ID ---
 Write-Host "Finding the DevContainer ID..."
+
+# 'devcontainer up' ends with a line of JSON that names the container it started.
+$containerId = $null
+foreach ($line in $upOutput -match '^\s*\{') {
+    try {
+        $result = $line | ConvertFrom-Json
+        if ($result.containerId) { $containerId = $result.containerId }
+    } catch {
+        Write-Verbose "Not a result: $line"
+    }
+}
+
+# Without that line, look for a container labelled with this folder. Network shares and
+# drives that only PowerShell knows have another name outside PowerShell.
 $currentFolder = (Get-Location).Path
+if ($currentFolder -notmatch '^[A-Za-z]:') { $currentFolder = (Get-Location).ProviderPath }
 
 # devcontainer 0.86.0 and later label the container with a lowercase drive letter, older
 # versions with the folder as it is. The filter only finds an exact match, so try both.
@@ -149,10 +166,10 @@ if ($currentFolder -cmatch '^[A-Z]:') {
 
 try {
     foreach ($labelFolder in $labelFolders) {
+        if ($containerId) { break }
         $containerIds = @(& $Backend ps --filter "label=devcontainer.local_folder=$labelFolder" --format '{{.ID}}')
         Assert-LastExitCode "$Backend ps"
         $containerId = $containerIds | Select-Object -First 1
-        if ($containerId) { break }
     }
 } catch {
     $displayCommand = "$Backend ps --filter `"label=devcontainer.local_folder=$labelFolder`" --format '{{.ID}}'"
