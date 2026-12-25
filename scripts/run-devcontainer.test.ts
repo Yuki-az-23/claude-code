@@ -52,15 +52,27 @@ test("finds the result after other lines", { skip }, () => {
   assert.equal(run({ up: `Building...\n{not json}\n${STARTED}` }).used, "started");
 });
 
-test("falls back to the folder label, with either case of the drive letter", { skip }, () => {
-  assert.equal(run({ labels: { "c:/proj": "lower" } }).used, "lower");
-  assert.equal(run({ up: "done\n", labels: { "C:/proj": "upper" } }).used, "upper");
+// A made-up drive is not what other programs see, so a label with its name is another folder's.
+test("falls back to the label of the real folder", { skip }, () => {
+  for (const drive of ["Proj", "P"]) {
+    assert.equal(run({ up: "done\n", drive, labels: { "DIR/proj": "real" } }).used, "real", drive);
+  }
+  const { status, used } = run({ drive: "P", labels: { "P:/proj": "other", "p:/proj": "other" } });
+  assert.notEqual(status, 0);
+  assert.equal(used, "");
 });
 
-test("falls back to the real folder on a drive that only PowerShell knows", { skip }, () => {
-  for (const drive of ["Proj", "P"]) {
-    assert.equal(run({ drive, labels: { "DIR/proj": "real" } }).used, "real", drive);
-  }
+// Real folders like these only exist on Windows, so this runs only the function.
+test("looks for a folder with either case of its drive letter", { skip }, () => {
+  const labelFolders = (folder: string) => {
+    const command = `$ast = [Management.Automation.Language.Parser]::ParseFile('${SCRIPT}', [ref]$null, [ref]$null)
+      . ([scriptblock]::Create($ast.Find({ $args[0].Name -eq 'Get-LabelFolder' }, $true).Extent.Text))
+      Get-LabelFolder '${folder}'`;
+    return spawnSync("pwsh", ["-NoProfile", "-Command", command], { encoding: "utf8" }).stdout.trim().split(/\r?\n/);
+  };
+  assert.deepEqual(labelFolders("C:\\proj"), ["c:\\proj", "C:\\proj"]);
+  assert.deepEqual(labelFolders("c:\\proj"), ["c:\\proj"]);
+  assert.deepEqual(labelFolders("\\\\server\\share"), ["\\\\server\\share"]);
 });
 
 test("shows devcontainer's progress", { skip }, () => {
