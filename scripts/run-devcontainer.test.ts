@@ -12,9 +12,9 @@ import { fileURLToPath } from "node:url";
 const SCRIPT = fileURLToPath(new URL("../Script/run_devcontainer_claude_code.ps1", import.meta.url));
 const skip = spawnSync("pwsh", ["-v"]).error ? "pwsh is not installed" : false;
 
-// Runs in the folder "proj" of a made-up drive. "up" is what "devcontainer up"
+// Runs in a folder of a made-up drive. "up" is what "devcontainer up"
 // prints, "labels" the containers that docker finds by folder label.
-function run({ up = "", upExit = 0, labels = {}, drive = "C" }: { up?: string; upExit?: number; labels?: Record<string, string>; drive?: string }) {
+function run({ up = "", upExit = 0, labels = {}, drive = "C", folder = "proj" }: { folder?: string; up?: string; upExit?: number; labels?: Record<string, string>; drive?: string }) {
   const dir = mkdtempSync(join(tmpdir(), "run-devcontainer-"));
   try {
     mkdirSync(join(dir, "bin"));
@@ -30,7 +30,7 @@ function run({ up = "", upExit = 0, labels = {}, drive = "C" }: { up?: string; u
       writeFileSync(join(dir, "bin", name), `#!/bin/bash\n${body}\n`);
       chmodSync(join(dir, "bin", name), 0o755);
     }
-    const command = `New-PSDrive -Name ${drive} -PSProvider FileSystem -Root '${dir}' | Out-Null; Set-Location ${drive}:/proj; & '${SCRIPT}' -Backend docker; exit $LASTEXITCODE`;
+    const command = `New-PSDrive -Name ${drive} -PSProvider FileSystem -Root '${dir}' | Out-Null; Set-Location ${drive}:/${folder}; & '${SCRIPT}' -Backend docker; exit $LASTEXITCODE`;
     const { status, stdout, stderr } = spawnSync("pwsh", ["-NoProfile", "-Command", command], {
       encoding: "utf8",
       env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}` },
@@ -57,6 +57,7 @@ test("falls back to the label of the real folder", { skip }, () => {
   for (const drive of ["Proj", "P"]) {
     assert.equal(run({ up: "done\n", drive, labels: { "DIR/proj": "real" } }).used, "real", drive);
   }
+  assert.equal(run({ drive: "P", folder: "", labels: { DIR: "root" } }).used, "root");
   const { status, used } = run({ drive: "P", labels: { "P:/proj": "other", "p:/proj": "other" } });
   assert.notEqual(status, 0);
   assert.equal(used, "");
@@ -72,7 +73,10 @@ test("looks for a folder with either case of its drive letter", { skip }, () => 
   };
   assert.deepEqual(labelFolders("C:\\proj"), ["c:\\proj", "C:\\proj"]);
   assert.deepEqual(labelFolders("c:\\proj"), ["c:\\proj"]);
-  assert.deepEqual(labelFolders("\\\\server\\share"), ["\\\\server\\share"]);
+  assert.deepEqual(labelFolders("C:\\"), ["c:\\", "C:\\"]);
+  assert.deepEqual(labelFolders("\\\\server\\share\\proj"), ["\\\\server\\share\\proj"]);
+  // devcontainer ends the name of a share itself with a backslash.
+  assert.deepEqual(labelFolders("\\\\server\\share"), ["\\\\server\\share\\"]);
 });
 
 test("shows devcontainer's progress", { skip }, () => {
