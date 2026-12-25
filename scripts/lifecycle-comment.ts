@@ -3,6 +3,7 @@
 // Posts a comment when a lifecycle label is applied to an issue,
 // giving the author a heads-up and a chance to respond before auto-close.
 
+import { postComment } from "./github-fetch.ts";
 import { lifecycle } from "./issue-lifecycle.ts";
 
 const DRY_RUN = process.argv.includes("--dry-run");
@@ -31,19 +32,11 @@ if (DRY_RUN) {
   process.exit(0);
 }
 
-const response = await fetch(
-  `https://api.github.com/repos/${repo}/issues/${issueNumber}/comments`,
-  {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/vnd.github.v3+json",
-      "Content-Type": "application/json",
-      "User-Agent": "lifecycle-comment",
-    },
-    body: JSON.stringify({ body }),
-  }
-);
+const response = await postComment(`https://api.github.com/repos/${repo}/issues/${issueNumber}`, body, {
+  Authorization: `Bearer ${token}`,
+  Accept: "application/vnd.github.v3+json",
+  "User-Agent": "lifecycle-comment",
+});
 
 if (!response.ok) {
   const text = await response.text();

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { fetchWithRetry } from "./github-fetch.ts";
+import { checkFresh, fetchWithRetry, isOutOfTime, NoLongerDueError, OutOfTimeError, postComment } from "./github-fetch.ts";
 
 declare global {
   var process: {
@@ -18,6 +18,7 @@ interface GitHubIssue {
   comments?: number;
   state?: string;
   state_reason?: string | null;
+  closed_by?: { type: string; id: number } | null;
 }
 
 interface GitHubComment {
@@ -25,6 +26,12 @@ interface GitHubComment {
   body: string;
   created_at: string;
   user: { type: string; id: number } | null;
+  author_association?: string;
+}
+
+interface GitHubEvent {
+  event: string;
+  created_at: string;
 }
 
 interface GitHubReaction {
@@ -36,6 +43,13 @@ const API = "https://api.github.com";
 // Each close posts a comment, and GitHub limits how fast those can be posted.
 const MAX_CLOSED_PER_RUN = 100;
 
+// GITHUB_TOKEN allows 1,000 requests an hour in most repositories, and each issue takes
+// at least one. A run that can't get through all of them starts with others every day.
+const ISSUES_PER_GROUP = 1000;
+
+// So many issues failing in a row means that GitHub is not working, not the issues.
+const MAX_FAILURES_IN_A_ROW = 5;
+
 class GitHubError extends Error {
   status: number;
   constructor(response: Response) {
@@ -44,25 +58,39 @@ class GitHubError extends Error {
   }
 }
 
-async function githubFetch(endpoint: string, token: string, method: string = 'GET', body?: any): Promise<Response> {
+function apiHeaders(token: string) {
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github.v3+json",
+    "User-Agent": "auto-close-duplicates-script",
+  };
+}
+
+async function githubFetch(
+  endpoint: string,
+  token: string,
+  method: string = 'GET',
+  body?: any,
+  isStillDue?: () => Promise<boolean>
+): Promise<Response> {
   const response = await fetchWithRetry(`${API}${endpoint}`, {
     method,
     headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/vnd.github.v3+json",
-      "User-Agent": "auto-close-duplicates-script",
+      ...apiHeaders(token),
       ...(body && { "Content-Type": "application/json" }),
     },
     ...(body && { body: JSON.stringify(body) }),
-  });
+  }, { isStillDue });
 
   if (!response.ok) throw new GitHubError(response);
   return response;
 }
 
-async function githubRequest<T>(endpoint: string, token: string, method: string = 'GET', body?: any): Promise<T> {
-  return (await githubFetch(endpoint, token, method, body)).json();
+async function githubRequest<T>(endpoint: string, token: string): Promise<T> {
+  return (await githubFetch(endpoint, token)).json();
 }
+
+const isGone = (error: unknown) => error instanceof GitHubError && (error.status === 404 || error.status === 410);
 
 // Reads every page of a list endpoint; GitHub returns only 30 items by default.
 async function githubList<T>(endpoint: string, token: string): Promise<T[]> {
@@ -94,9 +122,40 @@ function extractDuplicateIssueNumber(commentBody: string): number | null {
   return null;
 }
 
-// Whether closing the issue as a duplicate of target would leave no open original:
-// follows issues that were closed as duplicates themselves, which can lead back here.
-async function hasNoOriginal(owner: string, repo: string, issueNumber: number, target: number, token: string): Promise<boolean> {
+const isNotice = (comment: GitHubComment) =>
+  comment.body.includes("Found") &&
+  comment.body.includes("possible duplicate") &&
+  comment.user?.type === "Bot";
+
+// The issue that a closed duplicate was closed in favour of, if its comments tell.
+function findNamedOriginal(owner: string, repo: string, issue: GitHubIssue, comments: GitHubComment[]): number | null {
+  const byBot = comments
+    .filter((comment) => comment.user?.type === "Bot")
+    .map((comment) => comment.body.match(/closed as a duplicate of #(\d+)/)?.[1]);
+
+  // People write it at the start of a line. It counts from whoever closed the issue.
+  const isTrusted = (comment: GitHubComment) =>
+    (comment.user && comment.user.id === issue.closed_by?.id) ||
+    ["OWNER", "MEMBER", "COLLABORATOR"].includes(comment.author_association ?? "");
+  const byPerson = comments.filter(isTrusted).map((comment) => {
+    const match = comment.body.match(/^duplicate of (?:#|https:\/\/github\.com\/([^\/\s]+\/[^\/\s]+)\/issues\/)(\d+)/im);
+    const isHere = !match?.[1] || match[1].toLowerCase() === `${owner}/${repo}`.toLowerCase();
+    return isHere ? match?.[2] : undefined;
+  });
+
+  const wasClosedByBot = issue.closed_by?.type === "Bot";
+  const named = wasClosedByBot ? byBot.findLast(Boolean) : byPerson.findLast(Boolean) ?? byBot.findLast(Boolean);
+  if (named) return Number(named);
+
+  // This script closed it, but was stopped before it could say so.
+  const notice = comments.findLast(isNotice);
+  return wasClosedByBot && notice ? extractDuplicateIssueNumber(notice.body) : null;
+}
+
+// Why closing the issue as a duplicate of target would leave no issue to follow, or
+// null if there is one. Follows issues that were closed as duplicates themselves,
+// which can lead back here.
+async function whyNoOriginal(owner: string, repo: string, issueNumber: number, target: number, token: string): Promise<string | null> {
   const seen = new Set([issueNumber]);
   while (!seen.has(target)) {
     seen.add(target);
@@ -105,21 +164,69 @@ async function hasNoOriginal(owner: string, repo: string, issueNumber: number, t
     try {
       issue = await githubRequest(`/repos/${owner}/${repo}/issues/${target}`, token);
     } catch (error) {
-      if (error instanceof GitHubError && (error.status === 404 || error.status === 410)) return true;
+      if (isGone(error)) return `#${target} is gone`;
       throw error;
     }
-    if (issue.state !== "closed" || issue.state_reason !== "duplicate") return false;
+    if (issue.state !== "closed") return null;
+    // The sweep closes inactive issues, and asks people to open a new one.
+    if (issue.state_reason === "not_planned" && issue.closed_by?.type === "Bot") return `#${target} was closed without an answer`;
+    if (issue.state_reason !== "duplicate") return null;
 
     const comments = await githubList<GitHubComment>(`/repos/${owner}/${repo}/issues/${target}/comments`, token);
-    const next = comments
-      .filter((comment) => comment.user?.type === "Bot")
-      .map((comment) => comment.body.match(/closed as a duplicate of #(\d+)/)?.[1])
-      .findLast(Boolean);
+    const next = findNamedOriginal(owner, repo, issue, comments);
     // Closed by a person, who may have meant this issue.
-    if (!next) return true;
-    target = Number(next);
+    if (!next) return `#${target} was closed as a duplicate of an unknown issue`;
+    target = next;
   }
-  return true;
+  return `the duplicates lead back to #${target}`;
+}
+
+// The issue that this one should be closed as a duplicate of, or null to keep it open.
+async function findOriginal(owner: string, repo: string, issueNumber: number, threeDaysAgo: Date, token: string): Promise<number | null> {
+  const keep = (why: string) => {
+    console.log(`[DEBUG] Issue #${issueNumber} - ${why}, skipping`);
+    return null;
+  };
+
+  const path = `/repos/${owner}/${repo}/issues/${issueNumber}`;
+  const comments = await githubList<GitHubComment>(`${path}/comments`, token);
+  const dupeComments = comments.filter(isNotice);
+  if (dupeComments.length === 0) return keep("no duplicate comments found");
+
+  const lastDupeComment = dupeComments[dupeComments.length - 1];
+  if (new Date(lastDupeComment.created_at) > threeDaysAgo) return keep("duplicate comment is too recent");
+
+  // An issue can get more than one notice; an objection to any of them counts.
+  const firstDupeDate = new Date(dupeComments[0].created_at);
+  const isAfterNotice = ({ created_at }: { created_at: string }) => new Date(created_at) > firstDupeDate;
+  if (comments.some((comment) => !dupeComments.includes(comment) && isAfterNotice(comment))) {
+    return keep("has activity after duplicate comment");
+  }
+
+  // The duplicate comment promises that any thumbs-down prevents closing.
+  for (const dupeComment of dupeComments) {
+    const reactions = await githubList<GitHubReaction>(
+      `/repos/${owner}/${repo}/issues/comments/${dupeComment.id}/reactions`,
+      token
+    );
+    if (reactions.some((reaction) => reaction.content === "-1")) return keep("someone disagreed with duplicate detection");
+  }
+
+  const duplicateIssueNumber = extractDuplicateIssueNumber(lastDupeComment.body);
+  if (!duplicateIssueNumber) return keep("could not extract duplicate issue number from comment");
+
+  // Closing it again would undo what someone decided.
+  const events = await githubList<GitHubEvent>(`${path}/events`, token);
+  if (events.some((event) => event.event === "reopened" && isAfterNotice(event))) return keep("was reopened after duplicate comment");
+
+  const noOriginal = await whyNoOriginal(owner, repo, issueNumber, duplicateIssueNumber, token);
+  if (noOriginal) return keep(noOriginal);
+
+  // The list was read before other issues were handled, so look again.
+  const current = await githubRequest<GitHubIssue>(path, token);
+  if (current.state !== "open") return keep("was closed since it was listed");
+
+  return duplicateIssueNumber;
 }
 
 async function closeIssueAsDuplicate(
@@ -127,39 +234,27 @@ async function closeIssueAsDuplicate(
   repo: string,
   issueNumber: number,
   duplicateOfNumber: number,
-  token: string
+  token: string,
+  isStillDue: () => Promise<boolean>
 ): Promise<void> {
-  // Labels sent when closing would replace the issue's other labels.
-  await githubRequest(
-    `/repos/${owner}/${repo}/issues/${issueNumber}/labels`,
-    token,
-    'POST',
-    { labels: ['duplicate'] }
-  );
+  const path = `/repos/${owner}/${repo}/issues/${issueNumber}`;
 
-  await githubRequest(
-    `/repos/${owner}/${repo}/issues/${issueNumber}`,
-    token,
-    'PATCH',
-    {
-      state: 'closed',
-      state_reason: 'duplicate'
-    }
-  );
+  // Closed first: the rest can follow a wait, the closing only after a new check.
+  await githubFetch(path, token, 'PATCH', { state: 'closed', state_reason: 'duplicate' }, isStillDue);
 
-  await githubRequest(
-    `/repos/${owner}/${repo}/issues/${issueNumber}/comments`,
-    token,
-    'POST',
-    {
-      body: `This issue has been automatically closed as a duplicate of #${duplicateOfNumber}.
+  const response = await postComment(
+    `${API}${path}`,
+    `This issue has been automatically closed as a duplicate of #${duplicateOfNumber}.
 
 If this is incorrect, please re-open this issue or create a new one.
 
-🤖 Generated with [Claude Code](https://claude.ai/code)`
-    }
+🤖 Generated with [Claude Code](https://claude.ai/code)`,
+    apiHeaders(token)
   );
+  if (!response.ok) throw new GitHubError(response);
 
+  // Labels sent when closing would replace the issue's other labels.
+  await githubFetch(`${path}/labels`, token, 'POST', { labels: ['duplicate'] });
 }
 
 async function autoCloseDuplicates(): Promise<void> {
@@ -200,155 +295,62 @@ async function autoCloseDuplicates(): Promise<void> {
 
   console.log(`[DEBUG] Found ${issues.length} open issues with comments`);
 
+  const groups = Math.max(1, Math.ceil(issues.length / ISSUES_PER_GROUP));
+  const today = Math.floor(Date.now() / (1000 * 60 * 60 * 24));
+  const turn = (issue: GitHubIssue) => (((issue.number - today) % groups) + groups) % groups;
+  issues.sort((a, b) => turn(a) - turn(b));
+
   let processedCount = 0;
-  let candidateCount = 0;
+  let closedCount = 0;
+  let failuresInARow = 0;
 
   for (const issue of issues) {
-    processedCount++;
-    console.log(
-      `[DEBUG] Processing issue #${issue.number} (${processedCount}/${issues.length}): ${issue.title}`
-    );
-
-    console.log(`[DEBUG] Fetching comments for issue #${issue.number}...`);
-    const comments = await githubList<GitHubComment>(
-      `/repos/${owner}/${repo}/issues/${issue.number}/comments`,
-      token
-    );
-    console.log(
-      `[DEBUG] Issue #${issue.number} has ${comments.length} comments`
-    );
-
-    const dupeComments = comments.filter(
-      (comment) =>
-        comment.body.includes("Found") &&
-        comment.body.includes("possible duplicate") &&
-        comment.user?.type === "Bot"
-    );
-    console.log(
-      `[DEBUG] Issue #${issue.number} has ${dupeComments.length} duplicate detection comments`
-    );
-
-    if (dupeComments.length === 0) {
-      console.log(
-        `[DEBUG] Issue #${issue.number} - no duplicate comments found, skipping`
-      );
-      continue;
+    if (isOutOfTime()) {
+      console.log(`[INFO] Out of time after ${processedCount} of ${issues.length} issues`);
+      break;
     }
-
-    const lastDupeComment = dupeComments[dupeComments.length - 1];
-    const dupeCommentDate = new Date(lastDupeComment.created_at);
-    console.log(
-      `[DEBUG] Issue #${
-        issue.number
-      } - most recent duplicate comment from: ${dupeCommentDate.toISOString()}`
-    );
-
-    if (dupeCommentDate > threeDaysAgo) {
-      console.log(
-        `[DEBUG] Issue #${issue.number} - duplicate comment is too recent, skipping`
-      );
-      continue;
-    }
-    console.log(
-      `[DEBUG] Issue #${
-        issue.number
-      } - duplicate comment is old enough (${Math.floor(
-        (Date.now() - dupeCommentDate.getTime()) / (1000 * 60 * 60 * 24)
-      )} days)`
-    );
-
-    // An issue can get more than one notice; an objection to any of them counts.
-    const firstDupeDate = new Date(dupeComments[0].created_at);
-    const commentsAfterDupe = comments.filter(
-      (comment) =>
-        !dupeComments.includes(comment) &&
-        new Date(comment.created_at) > firstDupeDate
-    );
-    console.log(
-      `[DEBUG] Issue #${issue.number} - ${commentsAfterDupe.length} comments after duplicate detection`
-    );
-
-    if (commentsAfterDupe.length > 0) {
-      console.log(
-        `[DEBUG] Issue #${issue.number} - has activity after duplicate comment, skipping`
-      );
-      continue;
-    }
-
-    console.log(
-      `[DEBUG] Issue #${issue.number} - checking reactions on duplicate comments...`
-    );
-    const reactions: GitHubReaction[] = [];
-    for (const dupeComment of dupeComments) {
-      reactions.push(
-        ...(await githubList<GitHubReaction>(
-          `/repos/${owner}/${repo}/issues/comments/${dupeComment.id}/reactions`,
-          token
-        ))
-      );
-    }
-    console.log(
-      `[DEBUG] Issue #${issue.number} - duplicate comments have ${reactions.length} reactions`
-    );
-
-    // The duplicate comment promises that any thumbs-down prevents closing.
-    const hasThumbsDown = reactions.some(
-      (reaction) => reaction.content === "-1"
-    );
-    console.log(
-      `[DEBUG] Issue #${issue.number} - thumbs down reaction: ${hasThumbsDown}`
-    );
-
-    if (hasThumbsDown) {
-      console.log(
-        `[DEBUG] Issue #${issue.number} - someone disagreed with duplicate detection, skipping`
-      );
-      continue;
-    }
-
-    const duplicateIssueNumber = extractDuplicateIssueNumber(lastDupeComment.body);
-    if (!duplicateIssueNumber) {
-      console.log(
-        `[DEBUG] Issue #${issue.number} - could not extract duplicate issue number from comment, skipping`
-      );
-      continue;
-    }
-
-    if (await hasNoOriginal(owner, repo, issue.number, duplicateIssueNumber, token)) {
-      console.log(
-        `[INFO] Issue #${issue.number} - #${duplicateIssueNumber} is gone or was closed as a duplicate itself, with no other original, skipping`
-      );
-      continue;
-    }
-
-    if (candidateCount >= MAX_CLOSED_PER_RUN) {
+    if (closedCount >= MAX_CLOSED_PER_RUN) {
       console.log(`[INFO] Stopped at the limit of ${MAX_CLOSED_PER_RUN}; the next run goes on`);
       break;
     }
 
-    candidateCount++;
-    const issueUrl = `https://github.com/${owner}/${repo}/issues/${issue.number}`;
-    
+    console.log(
+      `[DEBUG] Processing issue #${issue.number} (${processedCount + 1}/${issues.length}): ${issue.title}`
+    );
+
     try {
-      console.log(
-        `[INFO] Auto-closing issue #${issue.number} as duplicate of #${duplicateIssueNumber}: ${issueUrl}`
-      );
-      await closeIssueAsDuplicate(owner, repo, issue.number, duplicateIssueNumber, token);
-      console.log(
-        `[SUCCESS] Successfully closed issue #${issue.number} as duplicate of #${duplicateIssueNumber}`
-      );
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const check = () => checkFresh(() => findOriginal(owner, repo, issue.number, threeDaysAgo, token));
+      const original = await check();
+      if (original !== null) {
+        console.log(
+          `[INFO] Auto-closing issue #${issue.number} as duplicate of #${original}: https://github.com/${owner}/${repo}/issues/${issue.number}`
+        );
+        await closeIssueAsDuplicate(owner, repo, issue.number, original, token, async () => (await check()) === original);
+        console.log(`[SUCCESS] Successfully closed issue #${issue.number} as duplicate of #${original}`);
+        closedCount++;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      failuresInARow = 0;
     } catch (error) {
-      console.error(
-        `[ERROR] Failed to close issue #${issue.number} as duplicate: ${error}`
-      );
-      process.exitCode = 1;
+      if (error instanceof OutOfTimeError) {
+        console.log(`[INFO] Out of time after ${processedCount} of ${issues.length} issues: ${error.message}`);
+        break;
+      }
+      if (error instanceof NoLongerDueError || isGone(error)) {
+        console.log(`[INFO] Issue #${issue.number} - changed or deleted since it was listed, skipping`);
+      } else {
+        console.error(`[ERROR] Failed to handle issue #${issue.number}: ${error}`);
+        process.exitCode = 1;
+        if (++failuresInARow >= MAX_FAILURES_IN_A_ROW) {
+          console.error(`[ERROR] Giving up after ${failuresInARow} failures in a row`);
+          break;
+        }
+      }
     }
+    processedCount++;
   }
 
-  console.log(
-    `[DEBUG] Script completed. Processed ${processedCount} issues, found ${candidateCount} candidates for auto-close`
-  );
+  console.log(`[DEBUG] Script completed. Processed ${processedCount} issues, closed ${closedCount}`);
 }
 
 autoCloseDuplicates().catch((error) => {
