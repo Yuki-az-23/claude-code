@@ -153,15 +153,17 @@ foreach ($line in $upOutput -match '^\s*\{') {
 }
 
 # Without that line, look for a container labelled with this folder. Network shares and
-# drives that only PowerShell knows have another name outside PowerShell.
-$currentFolder = (Get-Location).Path
-if ($currentFolder -notmatch '^[A-Za-z]:') { $currentFolder = (Get-Location).ProviderPath }
+# drives that only PowerShell knows have another name outside PowerShell, so that comes first.
+$currentFolder = (Get-Location).ProviderPath
 
 # devcontainer 0.86.0 and later label the container with a lowercase drive letter, older
 # versions with the folder as it is. The filter only finds an exact match, so try both.
-$labelFolders = @($currentFolder)
-if ($currentFolder -cmatch '^[A-Z]:') {
-    $labelFolders = @(($currentFolder.Substring(0, 1).ToLowerInvariant() + $currentFolder.Substring(1)), $currentFolder)
+$labelFolders = @()
+foreach ($folder in @($currentFolder, (Get-Location).Path)) {
+    if ($folder -cmatch '^[A-Z]:') {
+        $labelFolders += $folder.Substring(0, 1).ToLowerInvariant() + $folder.Substring(1)
+    }
+    if ($labelFolders -cnotcontains $folder) { $labelFolders += $folder }
 }
 
 try {

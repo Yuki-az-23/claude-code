@@ -23,7 +23,7 @@ function run({ up = "", upExit = 0, labels = {}, drive = "C" }: { up?: string; u
     writeFileSync(join(dir, "used"), "");
     const cases = Object.entries(labels).map(([folder, id]) => `*"=${folder.replace("DIR", dir)}") echo ${id};;`);
     const commands = {
-      devcontainer: `cat "${dir}/up"; exit ${upExit}`,
+      devcontainer: `echo "Building the image" >&2; cat "${dir}/up"; exit ${upExit}`,
       docker: `case "$1" in ps) case "$3" in ${cases.join(" ")} esac;; exec) echo "$3" >> "${dir}/used";; esac`,
     };
     for (const [name, body] of Object.entries(commands)) {
@@ -58,11 +58,19 @@ test("falls back to the folder label, with either case of the drive letter", { s
 });
 
 test("falls back to the real folder on a drive that only PowerShell knows", { skip }, () => {
-  assert.equal(run({ drive: "Proj", labels: { "DIR/proj": "real" } }).used, "real");
+  for (const drive of ["Proj", "P"]) {
+    assert.equal(run({ drive, labels: { "DIR/proj": "real" } }).used, "real", drive);
+  }
 });
 
-test("shows what devcontainer printed when it fails", { skip }, () => {
-  const { status, used, output } = run({ up: '{"outcome":"error","message":"no space left"}\n', upExit: 1 });
+test("shows devcontainer's progress", { skip }, () => {
+  assert.match(run({ up: STARTED }).output, /Building the image/);
+});
+
+// devcontainer also names the container when a command in it failed.
+test("shows what devcontainer printed when it fails, and does not open the container", { skip }, () => {
+  const up = '{"outcome":"error","message":"no space left","containerId":"broken"}\n';
+  const { status, used, output } = run({ up, upExit: 1 });
   assert.notEqual(status, 0);
   assert.equal(used, "");
   assert.match(output, /no space left/);
