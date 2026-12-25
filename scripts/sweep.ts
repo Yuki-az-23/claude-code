@@ -202,7 +202,11 @@ async function closeExpired(owner: string, repo: string) {
           .map((e) => new Date(e.created_at))
           .pop();
 
-        if (!labeledAt || labeledAt > cutoff) return { keep: `${label} label is too new` };
+        // Reopening the issue starts the time again.
+        const reopenedAt = events.filter((e) => e.event === "reopened").map((e) => new Date(e.created_at)).pop();
+        if (!labeledAt || labeledAt > cutoff || (reopenedAt && reopenedAt > cutoff)) {
+          return { keep: `${label} label or reopening is too recent` };
+        }
 
         // Skip if a non-bot user commented after the label was applied.
         // The triage workflow should remove lifecycle labels on human
@@ -222,7 +226,6 @@ async function closeExpired(owner: string, repo: string) {
         if (!isStillDue) return { keep: "changed since it was listed" };
 
         // An earlier run may have been stopped between its comment and the closing.
-        const reopenedAt = events.filter((e) => e.event === "reopened").map((e) => new Date(e.created_at)).pop();
         const isExplained = comments.some(
           (c) => c.body?.trim() === CLOSE_MESSAGE(reason) && !(reopenedAt && reopenedAt > new Date(c.created_at))
         );

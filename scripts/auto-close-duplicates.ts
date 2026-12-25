@@ -207,8 +207,10 @@ async function findOriginal(owner: string, repo: string, issueNumber: number, th
     return keep("has activity after duplicate comment");
   }
 
-  // The duplicate comment promises that any thumbs-down prevents closing.
-  for (const dupeComment of dupeComments) {
+  // The duplicate comment promises that any thumbs-down prevents closing. The comment
+  // of an interrupted closing can get one too.
+  const closingComments = comments.filter((comment) => isClosingComment(comment) && isAfterNotice(comment));
+  for (const dupeComment of [...dupeComments, ...closingComments]) {
     const reactions = await githubList<GitHubReaction>(
       `/repos/${owner}/${repo}/issues/comments/${dupeComment.id}/reactions`,
       token
@@ -230,7 +232,7 @@ async function findOriginal(owner: string, repo: string, issueNumber: number, th
   const current = await githubRequest<GitHubIssue>(path, token);
   if (current.state !== "open") return keep("was closed since it was listed");
 
-  const isExplained = comments.some((comment) => isClosingComment(comment) && isAfterNotice(comment));
+  const isExplained = closingComments.some((comment) => extractDuplicateIssueNumber(comment.body) === duplicateIssueNumber);
   return { original: duplicateIssueNumber, isExplained };
 }
 

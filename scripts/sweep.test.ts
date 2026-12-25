@@ -256,9 +256,11 @@ test("--dry-run writes nothing", () => {
   assert.deepEqual(last().writes, []);
 });
 
-test("explains a closing again after a reopening that kept the label", () => {
+test("a reopening that kept the label starts the time again", () => {
   run({});
-  const earlier = { ...last().writes[0].body, user: { type: "Bot" }, created_at: daysAgo(3) };
-  run({ comments: [earlier], events: [LABELED, { event: "reopened", created_at: daysAgo(2) }] });
-  assert.equal(last().writes.length, 2);
+  const earlier = { ...last().writes[0].body, user: { type: "Bot" }, created_at: daysAgo(12) };
+  const reopened = (days: number) => run({ comments: [earlier], events: [LABELED, { event: "reopened", created_at: daysAgo(days) }] });
+  assert.deepEqual(reopened(2).closed, []);
+  assert.deepEqual(reopened(10).closed, [1]);
+  assert.equal(last().writes.length, 2, "explained again");
 });

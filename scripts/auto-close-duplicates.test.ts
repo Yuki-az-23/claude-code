@@ -326,7 +326,7 @@ const limit = (request: string, seconds = 3000) => ({
   headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + seconds) },
 });
 
-for (const request of ["GET /repos/o/r/issues/5", "GET /repos/o/r/issues/1/events", "POST /repos/o/r/issues/1/comments", "PATCH /repos/o/r/issues/1"]) {
+for (const request of ["GET /repos/o/r/issues/5", "GET /repos/o/r/issues/1/events", "POST /repos/o/r/issues/1/comments", "POST /repos/o/r/issues/1/labels", "PATCH /repos/o/r/issues/1"]) {
   for (const [what, afterWait] of Object.entries({
     "an objection": { comments: [NOTICE, comment(901, "Not a duplicate", AUTHOR, 0)] },
     "a thumbs-down": { reactions: [{ user: AUTHOR, content: "-1" }] },
@@ -375,10 +375,13 @@ test("stops before the job is cancelled when the next reset is too late", async 
 });
 
 test("in a large repository each day starts with other issues", async () => {
+  const day = () => Math.floor(Date.now() / 86400000) % 3;
+  const before = day();
   const { output } = await run({ copies: { count: 2500, issue: open(1) }, issues: [], comments: [] });
   const order = [...output.matchAll(/Processing issue #(\d+)/g)].map((m) => Number(m[1]));
   assert.equal(order.length, 2500);
-  const today = Math.floor(Date.now() / 86400000) % 3;
+  const today = order[0] % 3;
+  assert.ok([before, day()].includes(today));
   assert.ok(order.slice(0, 833).every((n) => n % 3 === today), "today's third comes first");
   assert.ok(order.slice(840, 1660).every((n) => n % 3 === (today + 1) % 3), "then tomorrow's");
 });
@@ -435,4 +438,21 @@ test("a closing whose answer is lost is still explained and labelled", async () 
   const { code, writes } = await run({ early, changed: [{ number: 5, state: "open" }] });
   assert.equal(code, 0);
   assert.deepEqual(writes.map((w) => w.path.split("/").at(-1)), ["comments", "labels", "1"]);
+});
+
+test("a passing error while labelling does not stop the closing", async () => {
+  const { code, closed } = await run({ early: [{ request: "POST /repos/o/r/issues/1/labels", times: 1, status: 502 }] });
+  assert.deepEqual({ code, closed }, { code: 0, closed: [1] });
+});
+
+test("a thumbs-down on the comment of an interrupted closing keeps the issue open", async () => {
+  const world = { comments: [NOTICE, closedAs(5)], reactionsByComment: { 950: [{ user: AUTHOR, content: "-1" }] } };
+  assert.deepEqual((await run(world)).writes, []);
+});
+
+test("an interrupted closing that named another original is explained again", async () => {
+  const comments = [{ ...notice(6), created_at: daysAgo(20) }, { ...closedAs(6), created_at: daysAgo(15) }, notice(5)];
+  const { writes, closed } = await run({ comments });
+  assert.deepEqual(closed, [1]);
+  assert.match(writes[0].body.body, /duplicate of #5\./);
 });
